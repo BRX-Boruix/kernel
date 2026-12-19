@@ -16,3 +16,4 @@ pub const NAME_MAX: usize = 255;
 
 pub const CONSOLE_NODE_NAME: &str = "console";
 pub const CONSOLES_DIR_NAME: &str = "consoles";
+pub const CONSOLE_LOG_NODE_NAME: &str = "console-log";

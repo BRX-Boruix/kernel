@@ -302,6 +302,87 @@ impl INode for StdoutNode {
 }
 
 // ---------------------------------------------------------------------------
+// 仅进诊断通道的标准输出节点（J-TOKEN-C，ADR-043 决策 2 / ADR-044 落地第三件）
+// ---------------------------------------------------------------------------
+
+/// 「stdout 只进诊断通道」的写端节点：**串口收，屏幕不收**。
+///
+/// # 解决什么（实测缺陷）
+///
+/// 守护进程（`intel-hda` / `audiod` / `volumed` / `driverd` / `userd`）是普通用户态
+/// 进程，它们的 stdout 与用户的 shell 共用同一个全局 sink ⇒ 周期心跳会插进用户
+/// 正在写的命令行。ADR-043 决策 2 把「非 owner 输出如何处置」定为**用户态策略**，
+/// 本节点就是那条策略的具体出口：**转日志，不丢弃**（诊断要证据）。
+///
+/// # 为什么是节点而不是 spawn 标志位
+///
+/// ① `SyscallFrame` 只有 a1..a5，加标志位要动系统调用 ABI；
+/// ② ADR-044 §5.2 已裁定「走 devfs 节点，零新 syscall」——本节点沿用该范式；
+/// ③ 策略仍在用户态：**谁打开它、dup2 到 fd 1，是进程自己的决定**，
+///    内核不替任何进程做这个选择（ADR-043 决策 2a：拒绝隐式魔法）。
+///
+/// # 用法（用户态，纯 POSIX 动词）
+///
+/// ```text
+/// fd = open("/devices/console-log", O_WRONLY);
+/// dup2(fd, 1);   /* 之后本进程的 stdout 只进串口 */
+/// close(fd);
+/// ```
+pub struct LogStdoutNode;
+
+impl LogStdoutNode {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for LogStdoutNode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl INode for LogStdoutNode {
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, Error> {
+        // 只写端：读如实拒绝（不返回零字节冒充 EOF）。
+        Err(Error::PermissionDenied)
+    }
+
+    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, Error> {
+        // 分块与 stdout 同款（STDOUT_CHUNK）：本层零转换，字节直达诊断 sink。
+        let mut off = 0usize;
+        while off < buf.len() {
+            let n = core::cmp::min(buf.len() - off, STDOUT_CHUNK);
+            klib::console::write_bytes_diagnostic(&buf[off..off + n]);
+            off += n;
+        }
+        Ok(buf.len())
+    }
+
+    fn metadata(&self) -> Result<FileMetadata, Error> {
+        stream_metadata(false, true)
+    }
+
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn node_type(&self) -> Result<INodeType, Error> {
+        Ok(INodeType::CharacterDevice)
+    }
+
+    /// **它仍然是终端**：`isatty(fd)` 对 dup2 到本节点的 fd 必须返回真——
+    /// 守护据此决定要不要做行缓冲/颜色，行为应与真终端一致，只是不上屏。
+    fn is_terminal(&self) -> bool {
+        true
+    }
+
+    /// 稳定身份与本 console 的 stdout **刻意不同**：它是另一个节点。
+    fn stable_id(&self) -> u64 {
+        crate::console::CONSOLE_STABLE_ID_BASE ^ 0x4C4F_474F_5554 // 'LOG OUT' 区段标记
+    }
+}
+// ---------------------------------------------------------------------------
 // 句柄构造（进程创建时装入 fd 表 0/1/2 槽位）
 // ---------------------------------------------------------------------------
 

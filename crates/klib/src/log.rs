@@ -520,4 +520,59 @@ mod tests {
         let warn = String::from_utf8_lossy(&SINK_WARN.lock().unwrap()).to_string();
         assert!(warn.contains("user-stdout-marker"), "用户输出不得被级别过滤，实得 {warn:?}");
     }
+
+    // ---- J-TOKEN-C：守护 stdout 只进诊断 sink（TDD，先红后绿）----
+
+    /// 可声明「是不是诊断 sink」的测试 sink。
+    struct DiagSink {
+        diag: bool,
+        buf: &'static Mutex<Vec<u8>>,
+    }
+    impl crate::console::Console for DiagSink {
+        fn name(&self) -> &'static str { "diag-test" }
+        fn write_str(&self, s: &str) {
+            self.buf.lock().unwrap().extend_from_slice(s.as_bytes());
+        }
+        fn is_diagnostic_sink(&self) -> bool { self.diag }
+    }
+    static D_SERIAL: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static D_SCREEN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static D_SINK_SERIAL: DiagSink = DiagSink { diag: true, buf: &D_SERIAL };
+    static D_SINK_SCREEN: DiagSink = DiagSink { diag: false, buf: &D_SCREEN };
+    fn ensure_diag_sinks() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            assert!(crate::console::register_console(&D_SINK_SERIAL));
+            assert!(crate::console::register_console(&D_SINK_SCREEN));
+        });
+    }
+
+    /// **核心判据**：守护 stdout 走 `write_bytes_diagnostic` 时，只有诊断 sink 收到；
+    /// 而普通用户输出走 `write_bytes` 时，两者都必须收到。
+    ///
+    /// 这锁定的是 ADR-043 决策 2 的那条策略：非 owner 输出「转日志、不丢弃」。
+    /// 若这条坏了，用户会在 shell 里被守护心跳打断（本轮修复的实测缺陷）。
+    #[test]
+    fn daemon_stdout_reaches_only_diagnostic_sink() {
+        let _g = TEST_LOCK.lock().unwrap();
+        ensure_diag_sinks();
+        D_SERIAL.lock().unwrap().clear();
+        D_SCREEN.lock().unwrap().clear();
+
+        crate::console::write_bytes_diagnostic(b"daemon-heartbeat\n");
+        let ser = String::from_utf8_lossy(&D_SERIAL.lock().unwrap()).to_string();
+        let scr = String::from_utf8_lossy(&D_SCREEN.lock().unwrap()).to_string();
+        assert!(ser.contains("daemon-heartbeat"), "诊断 sink 必须收到守护 stdout，实得 {ser:?}");
+        assert!(!scr.contains("daemon-heartbeat"), "屏幕 sink 不得收到守护 stdout，实得 {scr:?}");
+
+        // 普通用户输出不受影响：两个 sink 都要收到。
+        D_SERIAL.lock().unwrap().clear();
+        D_SCREEN.lock().unwrap().clear();
+        crate::console::write_bytes(b"user-output-marker\n");
+        let ser2 = String::from_utf8_lossy(&D_SERIAL.lock().unwrap()).to_string();
+        let scr2 = String::from_utf8_lossy(&D_SCREEN.lock().unwrap()).to_string();
+        assert!(ser2.contains("user-output-marker"), "诊断 sink 也要收到用户输出");
+        assert!(scr2.contains("user-output-marker"), "屏幕必须收到用户输出，实得 {scr2:?}");
+    }
 }

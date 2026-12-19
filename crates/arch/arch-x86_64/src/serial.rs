@@ -429,6 +429,13 @@ impl klib::console::Console for SerialConsole {
     fn write_bytes(&self, bytes: &[u8]) {
         crate::serial::write_bytes(bytes);
     }
+    /// **串口是诊断通道**：接收守护进程声明「stdout 只进日志」的字节流（J-TOKEN-C）。
+    ///
+    /// 屏幕（framebuffer）不返回 true ⇒ 守护心跳不上屏，但串口全量保留
+    /// （事后排查要证据）。两者的需求不同，路由点只能落在 sink 上。
+    fn is_diagnostic_sink(&self) -> bool {
+        true
+    }
     fn flush(&self) {}
 }
 

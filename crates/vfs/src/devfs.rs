@@ -656,6 +656,16 @@ impl DevFS {
         let console_node = Arc::new(crate::console::ConsoleNode::new());
         root.add_child(crate::abi_generated::CONSOLE_NODE_NAME, console_node.clone());
 
+        // 4.55.7 /devices/console-log（J-TOKEN-C，ADR-043 决策 2 / ADR-044 落地第三件）
+        // 「stdout 只进诊断通道」的写端：串口收、屏幕不收。守护进程打开它并
+        // `dup2(fd, 1)` 之后，其周期心跳不再插进用户正在写的命令行。
+        // 路径是**契约**（与 /devices/console 同级），取自 constants.json 的单一事实源；
+        // 节点里没有运行期真值，故不存在「读不到要如实失败」的面。
+        root.add_child(
+            crate::abi_generated::CONSOLE_LOG_NODE_NAME,
+            Arc::new(crate::stdio::LogStdoutNode::new()),
+        );
+
         // 4.55.6 /devices/consoles/N（ADR-048 决策 1，T1：实例族挂载；
         // B3-C4 语义迁移：CONSOLES_N = **开机预创建数**（BORUIX_CONSOLES_N，
         // 默认 4、钳 1..=256），不是实例总数——运行期经 /system/console-requests

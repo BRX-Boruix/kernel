@@ -79,6 +79,24 @@ pub trait Console {
         crate::log::LogLevel::Debug
     }
 
+    /// 本 sink 是否接收**诊断日志流**（用户态守护进程声明「我的 stdout 只进日志」后走这里）。
+    ///
+    /// # 为什么需要（实测缺陷）
+    ///
+    /// `[intel-hda]` / `[audiod]` 等**用户态**守护是普通进程，它们的 stdout 与用户的
+    /// shell / 程序共用同一个全局 sink ⇒ 守护周期心跳会插进用户正在写的命令行。
+    /// 这不是内核日志问题（那条已由 [`min_log_level`] 解决），是**输出归属**问题
+    /// （ADR-043 决策 2 / ADR-044 的 J-TOKEN-C）。
+    ///
+    /// # 契约
+    ///
+    /// - 只有**字节透明的诊断通道**（串口）应返回 `true`；人看的屏幕返回 `false`。
+    /// - 默认 `false`（安全侧）：未声明的 sink 不会收到守护日志流。
+    /// - 与 [`min_log_level`] **正交**：前者管「谁的日志」，后者管「多严重的日志」。
+    fn is_diagnostic_sink(&self) -> bool {
+        false
+    }
+
     /// 冲刷（对带缓冲设备有用；默认空操作）。
     fn flush(&self) {}
 }
@@ -227,6 +245,31 @@ pub fn write_bytes(bytes: &[u8]) {
 ///
 /// 用户程序 stdout 走 [`write_bytes`]，**永远不按级别过滤**——把用户输出
 /// 当作「日志」过滤掉是伪造（S09：用户看不见自己的输出即可用性事故）。
+/// 把**守护进程的 stdout** 下发到诊断 sink（串口），不上屏幕（J-TOKEN-C）。
+///
+/// 与 [`write_bytes`] 的区别：只发给 [`Console::is_diagnostic_sink`] 为真的 sink。
+/// 与 [`write_log_bytes`] 的区别：那是**内核日志**按级别过滤，这是**用户态字节流**
+/// 按归属路由——两者正交，不可合并（用户输出没有「级别」可言）。
+///
+/// # 为什么不是「过滤掉」而是「换个 sink」
+///
+/// ADR-043 决策 2 把「非 owner 输出如何处置（缓冲/转日志/丢弃）」定为**用户态策略**。
+/// 本系统选「转日志」：诊断不丢（串口照收），人眼清净。丢弃会丢证据（S09）。
+pub fn write_bytes_diagnostic(bytes: &[u8]) {
+    let n = SINK_COUNT.load(Ordering::Acquire);
+    for i in 0..n {
+        let data = SINKS[i].data.load(Ordering::Acquire);
+        if data != 0 {
+            let vtable = SINKS[i].vtable.load(Ordering::Acquire);
+            let c: &'static dyn Console = unsafe {
+                core::mem::transmute::<(usize, usize), &'static dyn Console>((data, vtable))
+            };
+            if c.is_diagnostic_sink() {
+                c.write_bytes(bytes);
+            }
+        }
+    }
+}
 pub fn write_log_bytes(level: crate::log::LogLevel, bytes: &[u8]) {
     let n = SINK_COUNT.load(Ordering::Acquire);
     for i in 0..n {
