@@ -62,6 +62,23 @@ pub trait Console {
         self.write_str(&s);
     }
 
+    /// 本 sink 接收的**最低内核日志级别**（数字越小越紧急；`Debug` = 全收）。
+    ///
+    /// # 为什么需要（实测缺陷）
+    ///
+    /// 屏幕上会出现「用户正在写命令，突然插进一行内核日志」。根因是
+    /// [`write_bytes`] 向**所有** sink 无差别广播：串口（诊断用，要全量）与
+    /// framebuffer 终端（人看的，只要异常）收到的是**同一份**。
+    ///
+    /// # 契约（单点，别处不得自行过滤）
+    ///
+    /// - **只约束内核日志**（`log::__log` 经 [`write_log_bytes`] 的路径）；
+    ///   **用户程序 stdout 不受限**——用户输出必须始终可见，那是它的本职工作。
+    /// - 默认 `Debug`（全收）：既有 sink 行为零变化，只有显式覆写的 sink 才过滤。
+    fn min_log_level(&self) -> crate::log::LogLevel {
+        crate::log::LogLevel::Debug
+    }
+
     /// 冲刷（对带缓冲设备有用；默认空操作）。
     fn flush(&self) {}
 }
@@ -195,6 +212,37 @@ pub fn write_bytes(bytes: &[u8]) {
     }
 }
 
+/// 把**内核日志**按级别下发到愿意接收该级别的 sink（`log::__log` 专属入口）。
+///
+/// 与 [`write_bytes`] 的唯一区别：**逐 sink 过滤**。每个 sink 用
+/// [`Console::min_log_level`] 声明自己能收到的最低级别（数字越小越紧急），
+/// 低于它的日志不发给该 sink。
+///
+/// # 为什么不是「全局级别」
+///
+/// `log::set_level` 是**全局**开关，一关就串口也没了——诊断恰恰需要串口全量。
+/// 屏幕与串口的需求不同（人是偶尔看，串口是事后查），故过滤点必须在 sink 上。
+///
+/// # 用户输出不走这里
+///
+/// 用户程序 stdout 走 [`write_bytes`]，**永远不按级别过滤**——把用户输出
+/// 当作「日志」过滤掉是伪造（S09：用户看不见自己的输出即可用性事故）。
+pub fn write_log_bytes(level: crate::log::LogLevel, bytes: &[u8]) {
+    let n = SINK_COUNT.load(Ordering::Acquire);
+    for i in 0..n {
+        let data = SINKS[i].data.load(Ordering::Acquire);
+        if data != 0 {
+            let vtable = SINKS[i].vtable.load(Ordering::Acquire);
+            let c: &'static dyn Console = unsafe {
+                core::mem::transmute::<(usize, usize), &'static dyn Console>((data, vtable))
+            };
+            // 级别数字越小越紧急：`level <= sink 的最低级别` ⇒ 该 sink 要。
+            if level <= c.min_log_level() {
+                c.write_bytes(bytes);
+            }
+        }
+    }
+}
 /// stdout **行缓冲**写入：攒到换行（或缓冲将满）才整体提交给所有 sink。
 ///
 /// # 为什么需要（实测缺陷）

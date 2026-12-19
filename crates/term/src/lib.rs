@@ -430,6 +430,18 @@ impl klib::console::Console for TerminalConsole {
     fn write_str(&self, s: &str) {
         write_str(s);
     }
+
+    /// **屏幕只收 Warn 及以上**（Error / Warn），Info / Debug 不上面。
+    ///
+    /// 理由（实测缺陷）：串口是事后查的诊断通道，要全量；framebuffer 是人
+    /// 正在用的界面，Info 级日志（含驱动心跳、周期统计）会把用户正在写的
+    /// 命令行切断。两者需求不同，过滤点只能在 sink 上，不能是全局级别。
+    ///
+    /// **不含用户输出**：用户程序 stdout 经 `console::write_bytes` 直达本
+    /// sink，不经过级别过滤——否则用户看不见自己的输出（S09）。
+    fn min_log_level(&self) -> klib::log::LogLevel {
+        klib::log::LogLevel::Warn
+    }
     // write_byte 不覆写：trait 默认实现即「单字节自足文本」语义，
     // 契约成文见 klib::console::Console::write_byte（term1 T5 去重）。
     fn flush(&self) {

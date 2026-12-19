@@ -144,7 +144,10 @@ pub fn __log(level: LogLevel, args: fmt::Arguments) {
         // 避免二次格式化（T2 回归教训）。经原始字节路径下发——收尾已保证
         // 字符边界完整，文本 sink 的 lossy 转换走零分配 Borrowed 分支；
         // 此前 from_utf8().unwrap_or("") 在切点落进多字节字符时会整行蒸发。
-        crate::console::write_bytes(&buf[..=n]);
+        // 走**按级别过滤**的入口：屏幕只要 Warn+，串口要全量（见
+        // Console::min_log_level）。此前走无差别 write_bytes，于是内核 Info
+        // 日志会插进用户正在写的命令行里（实测缺陷）。
+        crate::console::write_log_bytes(level, &buf[..=n]);
     }
 }
 
@@ -449,5 +452,72 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains("[truncated]"));
         assert_eq!(crate::console::truncation_count(), before, "no spurious count");
+    }
+
+    // ---- 6.1 日志隔离：按 sink 分级（TDD，先红后绿）----
+
+    /// 可声明「最低接收级别」的测试 sink（各自独立缓冲，故能分别断言）。
+    struct LevelSink {
+        min: LogLevel,
+        buf: &'static Mutex<Vec<u8>>,
+    }
+    impl crate::console::Console for LevelSink {
+        fn name(&self) -> &'static str { "level-test" }
+        fn write_str(&self, s: &str) {
+            self.buf.lock().unwrap().extend_from_slice(s.as_bytes());
+        }
+        fn min_log_level(&self) -> LogLevel { self.min }
+    }
+    static SINK_ALL: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static SINK_WARN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static SINK_RECEIVER_ALL: LevelSink = LevelSink { min: LogLevel::Debug, buf: &SINK_ALL };
+    static SINK_RECEIVER_WARN: LevelSink = LevelSink { min: LogLevel::Warn, buf: &SINK_WARN };
+    fn ensure_level_sinks() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            assert!(crate::console::register_console(&SINK_RECEIVER_ALL));
+            assert!(crate::console::register_console(&SINK_RECEIVER_WARN));
+        });
+    }
+
+    /// **核心判据**：Info 级日志只有「全收 sink」拿得到；Warn/Error 两者都拿到。
+    ///
+    /// 这条锁定的是「屏幕只收 Warn+」这一行为——它修复的实测缺陷是
+    /// 「用户在 shell 里打字，突然插进一行内核 Info 日志」。
+    #[test]
+    fn log_level_filters_per_sink() {
+        let _g = TEST_LOCK.lock().unwrap();
+        ensure_level_sinks();
+        SINK_ALL.lock().unwrap().clear();
+        SINK_WARN.lock().unwrap().clear();
+        set_level(LogLevel::Debug); // 全局放行，确保过滤只发生在 sink 层
+
+        __log(LogLevel::Info, format_args!("info-line-marker"));
+        let all = String::from_utf8_lossy(&SINK_ALL.lock().unwrap()).to_string();
+        let warn = String::from_utf8_lossy(&SINK_WARN.lock().unwrap()).to_string();
+        assert!(all.contains("info-line-marker"), "全收 sink 必须收到 Info，实得 {all:?}");
+        assert!(!warn.contains("info-line-marker"), "Warn 级 sink 不得收到 Info，实得 {warn:?}");
+
+        SINK_ALL.lock().unwrap().clear();
+        SINK_WARN.lock().unwrap().clear();
+        __log(LogLevel::Error, format_args!("error-line-marker"));
+        let all2 = String::from_utf8_lossy(&SINK_ALL.lock().unwrap()).to_string();
+        let warn2 = String::from_utf8_lossy(&SINK_WARN.lock().unwrap()).to_string();
+        assert!(all2.contains("error-line-marker"), "全收 sink 必须收到 Error");
+        assert!(warn2.contains("error-line-marker"), "Warn 级 sink 必须收到 Error（更紧急），实得 {warn2:?}");
+    }
+
+    /// 用户输出**不受级别过滤**：它走 `write_bytes`，任何 sink 都必须收到。
+    /// 若这条坏了 = 用户看不见自己的输出（S09 可用性事故）。
+    #[test]
+    fn user_output_bypasses_level_filter() {
+        let _g = TEST_LOCK.lock().unwrap();
+        ensure_level_sinks();
+        SINK_WARN.lock().unwrap().clear();
+        set_level(LogLevel::Debug);
+        crate::console::write_bytes(b"user-stdout-marker\n");
+        let warn = String::from_utf8_lossy(&SINK_WARN.lock().unwrap()).to_string();
+        assert!(warn.contains("user-stdout-marker"), "用户输出不得被级别过滤，实得 {warn:?}");
     }
 }
