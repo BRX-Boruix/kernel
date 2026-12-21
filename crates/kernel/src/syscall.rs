@@ -4559,6 +4559,13 @@ fn sys_thread_spawn(frame: &mut SyscallFrame) -> u64 {
     let user_stack_top = frame.a2;
     // T2-0：a3 = 初始 rdi（starter/TCB 引导指针），经 initial_frame 置入新线程首跑 rdi。
     let starter = frame.a3;
+    // **入口与栈顶必须非 0**：否则派生出的线程首跑即 #PF（entry=0 → RIP=0），
+    // 而调用方拿到的是一个「成功」的 tid —— 错误被推迟到另一个执行流里，极难归因。
+    // 实测（2026-12-21，用户态探针）：entry=0 / stack=0 的调用**也返回了 pid**。
+    // 既有调用方不受影响（真实 pthread_create 一定给非 0 入口与栈顶）。
+    if entry == 0 || user_stack_top == 0 {
+        return pack_err(Error::InvalidParam);
+    }
     // 先取 tgid（借用立即结束），随后释放借用再调 spawn_thread_with（KA3：借用不跨越调度调用）。
     let Some(tgid) = current_proc_mut().map(|p| p.tgid()) else {
         return pack_err(Error::NotFound);
