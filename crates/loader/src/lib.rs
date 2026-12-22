@@ -1559,7 +1559,21 @@ fn hhdm_offset() -> Result<u64, Error> {
         // check_area_quota(e-s) 用同一字节口径，故结果一致。
         addr_space.check_area_quota(plan.vaddr_end - plan.vaddr_start)?;
 
-        let frames = collect_frames(plan.npages)?;
+        let mut frames = collect_frames(plan.npages)?;
+        // **复用已映射的页**（2026-12-22）：相邻 PT_LOAD 可以共享同一页（动态节、RELRO 都常这样）。
+        // 若不处理，两个段会各自分到一帧却要求映射到同一虚拟页 ⇒ PT::map 返回 AlreadyExists(17)，
+        // 用户侧表现为 `cannot execute ...: already exists`。
+        // 处理：目标虚拟页若已有映射，就**用现有的帧**并归还刚分配的那一帧（映射关系唯一，帧不浪费）。
+        for i in 0..plan.npages {
+            let va = plan.vaddr_start + (i as u64) * PAGE_SIZE;
+            if let Some(existing) = addr_space.translate(VirtAddr::new(va)) {
+                let existing_pa = existing.as_u64();
+                if existing_pa != frames[i] {
+                    mm::deallocate_frame(arch::PhysFrame::from_paddr_raw(frames[i]));
+                    frames[i] = existing_pa;
+                }
+            }
+        }
 
         for i in 0..plan.npages {
             let dst = (frames[i] + off) as *mut u8;
