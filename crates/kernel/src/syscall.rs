@@ -4320,7 +4320,10 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
     // 显式请求非默认权限时如实拒绝，绝不静默忽略（宁缺毋假，S09）。
     // **`prot == 0`（PROT_NONE，登记项⑥）同样拒绝**：shm 给不出「不可访问」的映射，
     // 静默给它 RW 就是伪造（此前 `prot == 0` 在这里被当成「默认」而放行）。
-    if (shared_id != 0 || flags & MEM_MAP_SHARED != 0) && prot != mm::user_space::PROT_DEFAULT {
+    // **a5 != 0 表示文件映射**，此时 `a3` 被解释为文件偏移而不是 shm 的 shared_id。
+    // 不加这个前置判断，任何 `p_offset != 0` 的段都会误入 shm 分支并拿到 NotSupported
+    // （实测：主程序首段 offset=0 正常，共享库的段全部失败）。
+    if frame.a5 == 0 && (shared_id != 0 || flags & MEM_MAP_SHARED != 0) && prot != mm::user_space::PROT_DEFAULT {
         return pack_err(Error::NotSupported);
     }
     if shared_id != 0 {
