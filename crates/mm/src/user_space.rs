@@ -98,6 +98,15 @@ pub enum UserAreaKind {
     Reserved,
     /// `mmap` 创建的匿名按需分页区域；可经 `munmap` 释放。
     AnonymousMmap,
+    /// **文件映射页缓存**：页映射的是**内核文件页缓存**里的帧，帧不归本地址空间所有。
+    ///
+    /// 与 `DeviceMmap` 同一所有权纪律：销毁/回收只清 PTE，绝不 `deallocate_frame`。
+    /// 差别在语义归属——这些帧由内核全局文件页表持有（跨进程共享同一份物理页），
+    /// 生命周期独立于任何单个地址空间。
+    ///
+    /// 诚实限制（第一版）：**文件页表不回收**（无淘汰）。容量 = 被映射过的不同文件页总量，
+    /// 即一个只有增量、没有淘汰的页缓存。要淘汰必须加引用计数与按内存压力触发的回收。
+    FileMmap,
     /// 设备 MMIO 映射（K2 `map_mmio_user`）：页**真实映射**设备物理帧，
     /// 帧不归本地址空间所有——销毁/回收只清 PTE，绝不 `deallocate_frame`
     /// （与 shm 同一所有权纪律）。
@@ -1385,8 +1394,9 @@ where
         let Some(&area) = areas.get(area_idx) else {
             return;
         };
-        // 设备 MMIO 区的帧不归本地址空间，绝不回收。
-        if area.kind == UserAreaKind::DeviceMmap {
+        // 设备 MMIO 区 / 文件页缓存区的帧都不归本地址空间，绝不回收。
+        // （FileMmap 的帧由内核全局文件页表持有，跨进程共享。）
+        if area.kind == UserAreaKind::DeviceMmap || area.kind == UserAreaKind::FileMmap {
             return;
         }
         drop(areas);
@@ -1507,7 +1517,7 @@ where
             while v < a.end.as_u64() {
                 if let Some(phys) = core.pt.translate(VirtAddr::new(v)) {
                     let _ = core.pt.unmap(VirtAddr::new(v));
-                    if a.kind != UserAreaKind::DeviceMmap {
+                    if a.kind != UserAreaKind::DeviceMmap && a.kind != UserAreaKind::FileMmap {
                         deallocate_frame(PhysFrame::from_paddr_raw(phys.as_u64()));
                     }
                 }
@@ -1756,7 +1766,7 @@ where
             VirtAddr::new(va + len),
             PageSize::Size4K,
             uflags,
-            UserAreaKind::AnonymousMmap,
+            UserAreaKind::FileMmap,
         )?;
         for i in 0..npages {
             if let Err(e) = core.pt.map(

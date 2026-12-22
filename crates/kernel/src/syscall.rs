@@ -4385,28 +4385,46 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
             Some(o) => o,
             None => return pack_err(Error::NotFound),
         };
+        // 文件身份用 `Arc<dyn INode>` 的指针值：同一 INode 实例跨进程共享时稳定，
+        // 且无需 metadata 提供 ino（`FileMetadata` 没有该字段）。
+        let ino = alloc::sync::Arc::as_ptr(&inode) as *const () as usize as u64;
         let mut frames: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         if frames.try_reserve_exact(npages).is_err() {
             return pack_err(Error::OutOfMemory);
         }
-        // 退款纪律：任何失败都必须把已取得帧全额归还（PhysFrame 非 RAII）。
-        macro_rules! refund {
-            () => {
-                for q in frames.iter() {
-                    mm::deallocate_frame(arch::PhysFrame::from_paddr_raw(*q));
+
+        // 命中页缓存则直接复用（**不再读文件**）；未命中才分配帧。
+        // 帧归全局表所有，故失败路径**不退还**已入表的帧（refund! 只退本次新分配且未入表的）。
+        let mut fresh: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        {
+            let mut cache = FILE_PAGE_CACHE.lock();
+            for i in 0..npages {
+                let key = (ino, frame.a3 + (i as u64) * PAGE);
+                if let Some(pa) = cache.get(&key) {
+                    frames.push(*pa);
+                    continue;
                 }
-            };
-        }
-        for _ in 0..npages {
-            match mm::allocate_frame() {
-                Some(f) => frames.push(f.start_paddr()),
-                None => {
-                    refund!();
-                    return pack_err(Error::OutOfMemory);
+                match mm::allocate_frame() {
+                    Some(f) => {
+                        let pa = f.start_paddr();
+                        cache.insert(key, pa);
+                        frames.push(pa);
+                        fresh.push(pa);
+                    }
+                    None => {
+                        for q in fresh.iter() {
+                            mm::deallocate_frame(arch::PhysFrame::from_paddr_raw(*q));
+                        }
+                        return pack_err(Error::OutOfMemory);
+                    }
                 }
             }
         }
+        // 只填**本次新分配**的页；命中缓存的页内容已经在（且可能被别的进程共享）。
         for i in 0..npages {
+            if !fresh.contains(&frames[i]) {
+                continue;
+            }
             let dst = (frames[i] + off) as *mut u8;
             let buf = unsafe { core::slice::from_raw_parts_mut(dst, PAGE as usize) };
             buf.fill(0);
@@ -4414,18 +4432,16 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
             if pg < fsize {
                 let want = core::cmp::min(PAGE, fsize - pg) as usize;
                 if let Err(e) = inode.read_at(pg, &mut buf[..want]) {
-                    refund!();
                     return pack_err(e);
                 }
             }
         }
+        drop(fresh);
         let addr_space = proc.addr_space();
+        // 帧归全局文件页表所有，映射失败**不退帧**（页仍在缓存里，下次可复用）。
         return match addr_space.mmap_user_with_frames(size, pf, &frames) {
             Ok(a) => pack_ok(a),
-            Err(e) => {
-                refund!();
-                pack_err(e)
-            }
+            Err(e) => pack_err(e),
         };
     }
     match proc.addr_space().mmap_user(size, pf) {
@@ -4442,6 +4458,16 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
 /// prot == 0（POSIX **PROT_NONE**）**已支持**（语义忠实性审查登记项⑥）：映射保留为
 /// present 但**不带 user 位** ⇒ 用户态任何访问都触发保护性 #PF（SIGSEGV），而映射本身
 /// 仍在册（可再 mprotect 回去、可 munmap）。此前如实 NotSupported（抽象层当时没有这个表示）。
+/// **内核文件页表**（跨进程共享同一份物理页）。
+///
+/// 键 = (文件身份, 文件页偏移)。命中即复用已有物理帧 ⇒ 两个进程映射同一个 `.so`
+/// 只占**一份**物理内存（硬性验收 ①）。
+///
+/// 诚实限制（第一版）：**只增不淘汰**。容量 = 被映射过的不同文件页总量。
+/// 这是有意取舍：加淘汰需要引用计数与内存压力回调，属下一阶段。
+static FILE_PAGE_CACHE: spin::Mutex<alloc::collections::BTreeMap<(u64, u64), u64>> =
+    spin::Mutex::new(alloc::collections::BTreeMap::new());
+
 fn sys_mprotect(frame: &mut SyscallFrame) -> u64 {
     let addr = frame.a1;
     let len = frame.a2;
