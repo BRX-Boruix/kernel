@@ -4390,9 +4390,10 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
             Some(o) => o,
             None => return pack_err(Error::NotFound),
         };
-        // 文件身份用 `Arc<dyn INode>` 的指针值：同一 INode 实例跨进程共享时稳定，
-        // 且无需 metadata 提供 ino（`FileMetadata` 没有该字段）。
-        let ino = alloc::sync::Arc::as_ptr(&inode) as *const () as usize as u64;
+        // **文件身份必须跨进程稳定**：用 `inode.stable_id()`（内核单点提供的稳定编号），
+        // 而不是 `Arc::as_ptr`——后者是**进程内**指针，两个进程映射同一文件会得到不同键，
+        // 于是页缓存永远不命中，硬性验收 ①（两进程共享一份物理页）无法成立。
+        let ino = inode.stable_id();
         let mut frames: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         if frames.try_reserve_exact(npages).is_err() {
             return pack_err(Error::OutOfMemory);
