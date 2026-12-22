@@ -1840,6 +1840,36 @@ where
         Ok(va)
     }
 
+    /// `mmap_user_fixed`：在**调用方指定地址**预留一段匿名按需分页区（A2-α）。
+    ///
+    /// 为什么需要：装载器要求所有段保持相对偏移（同一连续布局），而
+    /// [`Self::mmap_user`] 由内核挑址；可写段又**不能**走文件映射（那是共享页），
+    /// 所以必须有「固定位置的匿名可写空间」。
+    ///
+    /// 语义：只**记账**（present=0），页由 `handle_page_fault` 按需补——
+    /// 与 `mmap_user` 一致，只是地址由调用方给定。
+    ///
+    /// 拒绝：未对齐 / `size == 0` → InvalidParam；与已有区域相交 → **NoSpace（绝不覆盖）**。
+    pub fn mmap_user_fixed(&self, va: u64, size: u64, flags: PageFlags) -> Result<u64, PT::Error> {
+        const PAGE: u64 = 4096;
+        if size == 0 || va % PAGE != 0 {
+            return Err(Error::InvalidParam.into());
+        }
+        let len = align_up_checked(size, PAGE).ok_or(Error::InvalidParam)?;
+        let uflags = flags.user();
+        if self.overlaps(va, va + len) {
+            return Err(Error::NoSpace.into());
+        }
+        self.reserve_user_with_kind(
+            VirtAddr::new(va),
+            VirtAddr::new(va + len),
+            PageSize::Size4K,
+            uflags,
+            UserAreaKind::AnonymousMmap,
+        )?;
+        Ok(va)
+    }
+
     pub fn map_mmio_user(&self, phys: u64, size: u64) -> Result<u64, PT::Error> {
         const PAGE: u64 = 4096;
         if size == 0 || phys % PAGE != 0 {

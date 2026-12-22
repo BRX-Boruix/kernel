@@ -4457,6 +4457,17 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
             Err(e) => pack_err(e),
         };
     }
+    // **固定地址匿名映射**（A2-α）：装载器需要固定布局里的可写空间。
+    // 编码与文件映射的 FIXED 一致（a2 bit62 + 地址掩码），此处 a5==0 故不与之冲突。
+    const FIXED_BIT_A: u64 = 1 << 62;
+    const FIXED_ADDR_MASK_A: u64 = 0x0000_FFFF_FFFF_F000;
+    if flags & FIXED_BIT_A != 0 {
+        let target = flags & FIXED_ADDR_MASK_A;
+        return match proc.addr_space().mmap_user_fixed(target, size, pf) {
+            Ok(addr) => pack_ok(addr),
+            Err(e) => pack_err(e),
+        };
+    }
     match proc.addr_space().mmap_user(size, pf) {
         Ok(addr) => pack_ok(addr),
         Err(e) => pack_err(e),
