@@ -545,6 +545,21 @@ where
         // 区域，调用方无从回收，泄漏页表项与页映射。失败时逆序解映射
         // 已建页后再上抛，与 loader 段帧退款纪律一致。
         for &phys in phys_frames.iter().take(count as usize) {
+            // **幂等映射**（2026-12-22）：同一虚拟页已指向**同一物理帧**时视为成功。
+            //
+            // 为什么必须有：ELF 里两个 PT_LOAD 共享一页是**合法**布局（GNU_RELRO、
+            // 动态节的 .dynsym/.rela 都常这样）。加载器按段调用本函数，同一页会被要求
+            // 映射两次；旧实现直接 `pt.map` → AlreadyExists(17) → 用户侧
+            // `cannot execute ...: already exists`。静态程序恰好不共享页，所以一直没暴露。
+            //
+            // 安全性：映射关系完全相同时重复建立是空操作；**帧不同**仍然如实报错
+            // （那才是真的冲突）。
+            if let Some(existing) = core.pt.translate(VirtAddr::new(vaddr)) {
+                if existing.as_u64() == phys {
+                    vaddr += page;
+                    continue;
+                }
+            }
             if let Err(err) = core
                 .pt
                 .map(VirtAddr::new(vaddr), PhysAddr::new(phys), size, uflags)
