@@ -1786,6 +1786,60 @@ where
         Ok(va)
     }
 
+    /// `mmap_file_fixed`：在**调用方指定的虚拟地址**上映射文件页（A2-1）。
+    ///
+    /// 为什么需要它：装载器要求所有段保持**相对偏移**（同一连续块），
+    /// 而 [`Self::mmap_user_with_frames`] 由内核挑地址，做不到。
+    ///
+    /// 拒绝语义（一次性说清）：
+    /// - `va` 未 4KiB 对齐 / `size == 0` → InvalidParam
+    /// - `va` 落在用户半区之外 → OutOfRange（由 reserve 内校验）
+    /// - 与已有区域重叠 → NoSpace（**绝不静默覆盖**，覆盖会踩掉别人的映射）
+    pub fn mmap_file_fixed(
+        &self,
+        va: u64,
+        size: u64,
+        flags: PageFlags,
+        frames: &[u64],
+    ) -> Result<u64, PT::Error> {
+        const PAGE: u64 = 4096;
+        if size == 0 || va % PAGE != 0 {
+            return Err(Error::InvalidParam.into());
+        }
+        let len = align_up_checked(size, PAGE).ok_or(Error::InvalidParam)?;
+        let npages = (len / PAGE) as usize;
+        if frames.len() < npages {
+            return Err(Error::InvalidParam.into());
+        }
+        let uflags = flags.user();
+        let mut core = self.core.lock();
+        if self.overlaps(va, va + len) {
+            return Err(Error::NoSpace.into());
+        }
+        self.reserve_user_with_kind(
+            VirtAddr::new(va),
+            VirtAddr::new(va + len),
+            PageSize::Size4K,
+            uflags,
+            UserAreaKind::FileMmap,
+        )?;
+        for i in 0..npages {
+            if let Err(e) = core.pt.map(
+                VirtAddr::new(va + (i as u64) * PAGE),
+                PhysAddr::new(frames[i]),
+                PageSize::Size4K,
+                uflags,
+            ) {
+                for j in 0..i {
+                    let _ = core.pt.unmap(VirtAddr::new(va + (j as u64) * PAGE));
+                }
+                self.areas.lock().retain(|a| a.start.as_u64() != va);
+                return Err(e);
+            }
+        }
+        Ok(va)
+    }
+
     pub fn map_mmio_user(&self, phys: u64, size: u64) -> Result<u64, PT::Error> {
         const PAGE: u64 = 4096;
         if size == 0 || phys % PAGE != 0 {

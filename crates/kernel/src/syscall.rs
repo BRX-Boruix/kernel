@@ -4439,6 +4439,19 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
         drop(fresh);
         let addr_space = proc.addr_space();
         // 帧归全局文件页表所有，映射失败**不退帧**（页仍在缓存里，下次可复用）。
+        //
+        // **固定地址模式**（A2-1，装载器需要保持段间相对偏移）：
+        //   a2 bit62 = FIXED；目标 vaddr = a2 & 0x0000_FFFF_FFFF_F000。
+        // 为什么不用低位：a2 的 bit0 已是 `MEM_MAP_SHARED`，低位复用会串到 shm 分支。
+        const FIXED_BIT: u64 = 1 << 62;
+        const FIXED_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+        if flags & FIXED_BIT != 0 {
+            let target = flags & FIXED_ADDR_MASK;
+            return match addr_space.mmap_file_fixed(target, size, pf, &frames) {
+                Ok(a) => pack_ok(a),
+                Err(e) => pack_err(e),
+            };
+        }
         return match addr_space.mmap_user_with_frames(size, pf, &frames) {
             Ok(a) => pack_ok(a),
             Err(e) => pack_err(e),
