@@ -1185,7 +1185,9 @@ fn init_livecd() {
     let mount_table = Arc::new(MountTable::new(ramfs));
     build_skeleton(&mount_table);
     let volumes_mounted = try_mount_ext2_volumes(&mount_table, None);
-    mount_programs_from_iso(&mount_table);
+    mount_iso_subdir(&mount_table, "programs");
+    // **系统动态库目录**：程序自带的同名库优先，找不到时用它（Windows 心智）。
+    mount_iso_subdir(&mount_table, "libraries");
 
     VFS_ROOT.call_once(|| mount_table);
     if volumes_mounted {
@@ -1206,7 +1208,7 @@ fn init_livecd() {
 /// 空目录——ADR-028 单源语义保留：/programs 唯一来源=介质）。介质缺失
 ///（无 -cdrom）或非 ISO 介质（挂了数据盘到 cd 口）时如实留痕跳过，`/programs`
 /// 保持骨架空目录——绝不伪造内容（S09）。数据盘（/volumes/*）全程不触碰。
-fn mount_programs_from_iso(mount_table: &Arc<vfs::mount::MountTable>) {
+fn mount_iso_subdir(mount_table: &Arc<vfs::mount::MountTable>, subdir: &str) {
     let count = driver::DriverHub::device_count();
     for i in 0..count {
         let Some(info) = driver::DriverHub::device_info_at(i) else {
@@ -1224,21 +1226,22 @@ fn mount_programs_from_iso(mount_table: &Arc<vfs::mount::MountTable>) {
         };
         let bridge = cached_bridge_for(info.name, ops);
         // ISO 的 /programs 子目录存在才挂（空目录也合法——介质可以没有程序）。
-        let iso = match fs::iso9660::IsoFs::open_subroot(bridge, &["programs"]) {
+        let iso = match fs::iso9660::IsoFs::open_subroot(bridge, &[subdir]) {
             Ok(iso) => iso,
             // NotFound = 介质不是 ISO9660 或无 /programs 子目录：如实留痕。
             Err(_) => {
                 klib::info!(
-                    "[vfs] {} has no ISO9660 /programs subtree; /programs stays empty skeleton",
-                    info.name
+                    "[vfs] {} has no ISO9660 /{} subtree; /{} stays empty skeleton",
+                    info.name, subdir, subdir
                 );
                 continue;
             }
         };
-        match mount_table.mount_named(String::from("/programs"), Arc::new(iso)) {
+        match mount_table.mount_named(alloc::format!("/{}", subdir), Arc::new(iso)) {
             Ok(final_path) => {
                 klib::info!(
-                    "[vfs] /programs mounted from {} (ISO9660 real directory on medium)",
+                    "[vfs] /{} mounted from {} (ISO9660 real directory on medium)",
+                    subdir,
                     info.name
                 );
                 // MOUNTED_DEVICES 登记（卸载/热插拔闭环口径一致）。
@@ -1248,12 +1251,12 @@ fn mount_programs_from_iso(mount_table: &Arc<vfs::mount::MountTable>) {
                 return;
             }
             Err(e) => {
-                klib::error!("[vfs] /programs mount from {} failed: {:?}", info.name, e);
+                klib::error!("[vfs] /{} mount from {} failed: {:?}", subdir, info.name, e);
                 return;
             }
         }
     }
-    klib::info!("[vfs] no cd device with ISO /programs found; /programs stays empty skeleton");
+    klib::info!("[vfs] no cd device with ISO /{} found; /{} stays empty skeleton", subdir, subdir);
 }
 
 /// 安装模式：把启动盘分区（mbr_disk_id + partition_index）的 EXT2 挂为根，
