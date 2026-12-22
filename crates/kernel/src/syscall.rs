@@ -4326,7 +4326,9 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
     if frame.a5 == 0 && (shared_id != 0 || flags & MEM_MAP_SHARED != 0) && prot != mm::user_space::PROT_DEFAULT {
         return pack_err(Error::NotSupported);
     }
-    if shared_id != 0 {
+    // **a5 != 0 时 a3 是文件偏移，不是 shared_id** —— 不加这个前置，任何 `p_offset != 0`
+    // 的段都会走 shm 分支，而 `shm_map` 失败如实返回 `NotFound`（实测就这样）。
+    if frame.a5 == 0 && shared_id != 0 {
         let addr_space = proc.addr_space();
         return match ipc::shm_map::<arch_x86_64::paging::X86PageTable>(shared_id, addr_space) {
             Ok(vaddr) => pack_ok(vaddr),
