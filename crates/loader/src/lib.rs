@@ -1282,7 +1282,7 @@ mod backend {
     /// 表尚无 Internal 类变体（LD2 的 ExecFormat 已按其自身语义落地，与此
     /// 不同族），暂取 `NotFound` 表达；动态上下文经日志输出（ADR-010：
     /// 错误码保持零分配、可比较）。
-    fn hhdm_offset() -> Result<u64, Error> {
+fn hhdm_offset() -> Result<u64, Error> {
         arch::PHYS_OFFSET.get().copied().ok_or(Error::NotFound)
     }
 

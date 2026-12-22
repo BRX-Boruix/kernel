@@ -1725,6 +1725,57 @@ where
     /// 真实映射改 pt 结构 → 取 `core` 锁全程；空闲扫描传游标入 `find_free_region`
     /// （不重入 core），记账走 `reserve_user_with_kind`。保持原语义：本路径**不**
     /// 推进 mmap 游标（DeviceMmap 记账入 areas，后续扫描靠区域声明避让即可）。
+    /// `mmap_user_with_frames`：把**调用方提供的物理帧**映射进一段新的 mmap 区域。
+    ///
+    /// 用途：文件映射（`.so` 装载）——调用方读文件填好帧后交进来。
+    /// 区域种类取 `AnonymousMmap`：帧**归本地址空间所有**；`unmap_area_pages`
+    /// 除 `DeviceMmap` 外都会 `unmap + deallocate_frame`（见本文件 1389 行），
+    /// 故 munmap / 进程退出会真正归还帧，不会泄漏。
+    ///
+    /// 形状照抄 [`Self::map_mmio_user`]（挑区间 → 记账 → 逐页真实映射 → 失败回滚+撤账）。
+    pub fn mmap_user_with_frames(
+        &self,
+        size: u64,
+        flags: PageFlags,
+        frames: &[u64],
+    ) -> Result<u64, PT::Error> {
+        const PAGE: u64 = 4096;
+        if size == 0 {
+            return Err(Error::InvalidParam.into());
+        }
+        let len = align_up_checked(size, PAGE).ok_or(Error::InvalidParam)?;
+        let npages = (len / PAGE) as usize;
+        if frames.len() < npages {
+            return Err(Error::InvalidParam.into());
+        }
+        let uflags = flags.user();
+        let mut core = self.core.lock();
+        let va = self.find_free_region(core.next_mmap, len).ok_or(Error::NoSpace)?;
+        self.reserve_user_with_kind(
+            VirtAddr::new(va),
+            VirtAddr::new(va + len),
+            PageSize::Size4K,
+            uflags,
+            UserAreaKind::AnonymousMmap,
+        )?;
+        for i in 0..npages {
+            if let Err(e) = core.pt.map(
+                VirtAddr::new(va + (i as u64) * PAGE),
+                PhysAddr::new(frames[i]),
+                PageSize::Size4K,
+                uflags,
+            ) {
+                for j in 0..i {
+                    let _ = core.pt.unmap(VirtAddr::new(va + (j as u64) * PAGE));
+                }
+                self.areas.lock().retain(|a| a.start.as_u64() != va);
+                return Err(e);
+            }
+        }
+        core.next_mmap = va + len;
+        Ok(va)
+    }
+
     pub fn map_mmio_user(&self, phys: u64, size: u64) -> Result<u64, PT::Error> {
         const PAGE: u64 = 4096;
         if size == 0 || phys % PAGE != 0 {

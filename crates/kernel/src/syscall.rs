@@ -4351,6 +4351,83 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
             }
         };
     }
+    // ---- A1：**文件映射（只读）** ----
+    //
+    // ABI 扩展（此前未用的两个参数位，对既有调用方零影响）：
+    //   a5 = fd（0 = 匿名映射，走原有路径）
+    //   a3 = 文件偏移（**仅当 a5 != 0 时**这样解释；须 4KiB 对齐）
+    //
+    // 为什么偏移放在 a3 而不是 a6：`SyscallFrame` 只捕获 a1..a5（arch/src/syscall.rs:23），
+    // 没有 a6。a3 原本是 shm 的 shared_id —— 而 shm 分支在 a5!=0 时不适用，
+    // 故复用不产生歧义（两者互斥）。
+    //
+    // 第一阶段**只做只读**：写映射需要 COW 与写回，如实 NotSupported，
+    // 绝不静默当成匿名映射（那会让调用方以为写会落到文件）。
+    if frame.a5 != 0 {
+        const PROT_WRITE_BIT: u64 = 1 << 1;
+        if prot & PROT_WRITE_BIT != 0 {
+            return pack_err(Error::NotSupported);
+        }
+        if size == 0 || frame.a3 % 4096 != 0 {
+            return pack_err(Error::InvalidParam);
+        }
+        let Some(proc) = current_proc_mut() else {
+            return pack_err(Error::NotFound);
+        };
+        let inode = match proc.get_fd(frame.a5 as usize) {
+            Some(vfs::file_handle::OpenHandle::File(h)) => h.inode.clone(),
+            _ => return pack_err(Error::BadFd),
+        };
+        let fsize = inode.metadata().map(|m| m.size).unwrap_or(0);
+        const PAGE: u64 = 4096;
+        let npages = ((size + PAGE - 1) / PAGE) as usize;
+        let off = match arch::PHYS_OFFSET.get().copied() {
+            Some(o) => o,
+            None => return pack_err(Error::NotFound),
+        };
+        let mut frames: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        if frames.try_reserve_exact(npages).is_err() {
+            return pack_err(Error::OutOfMemory);
+        }
+        // 退款纪律：任何失败都必须把已取得帧全额归还（PhysFrame 非 RAII）。
+        macro_rules! refund {
+            () => {
+                for q in frames.iter() {
+                    mm::deallocate_frame(arch::PhysFrame::from_paddr_raw(*q));
+                }
+            };
+        }
+        for _ in 0..npages {
+            match mm::allocate_frame() {
+                Some(f) => frames.push(f.start_paddr()),
+                None => {
+                    refund!();
+                    return pack_err(Error::OutOfMemory);
+                }
+            }
+        }
+        for i in 0..npages {
+            let dst = (frames[i] + off) as *mut u8;
+            let buf = unsafe { core::slice::from_raw_parts_mut(dst, PAGE as usize) };
+            buf.fill(0);
+            let pg = frame.a3 + (i as u64) * PAGE;
+            if pg < fsize {
+                let want = core::cmp::min(PAGE, fsize - pg) as usize;
+                if let Err(e) = inode.read_at(pg, &mut buf[..want]) {
+                    refund!();
+                    return pack_err(e);
+                }
+            }
+        }
+        let addr_space = proc.addr_space();
+        return match addr_space.mmap_user_with_frames(size, pf, &frames) {
+            Ok(a) => pack_ok(a),
+            Err(e) => {
+                refund!();
+                pack_err(e)
+            }
+        };
+    }
     match proc.addr_space().mmap_user(size, pf) {
         Ok(addr) => pack_ok(addr),
         Err(e) => pack_err(e),
