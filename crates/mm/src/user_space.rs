@@ -2230,15 +2230,36 @@ where
         // munmap 认的是**地址区间**。旧实现只找"单个完整覆盖的区域"，于是
         // 「整段 mmap → 按段 mprotect → 整段 munmap」这条最自然的用法必然 NotFound
         // （实测：rtld 的 dlclose 对 12288 字节的 .so 整段 munmap 得到 NotFound）。
-        let plan = {
+        // 规划时**同时**记下每段的帧所有权：只有 `AnonymousMmap` 的帧归本地址空间，
+        // `FileMmap` 的帧由内核全局文件页缓存持有（跨进程共享）——在这里逐页
+        // `deallocate_frame` 会把别的进程还在用的页交还给 buddy（静默内存破坏）。
+        let (plan, spans) = {
             let areas = self.areas.lock();
-            plan_anonymous_unmap(&areas, start, end)?
+            let plan = plan_anonymous_unmap(&areas, start, end)?;
+            let mut spans: Vec<(u64, u64, bool)> = Vec::new();
+            for a in areas.iter() {
+                if a.end.as_u64() <= start || a.start.as_u64() >= end {
+                    continue;
+                }
+                spans.push((
+                    a.start.as_u64(),
+                    a.end.as_u64(),
+                    a.kind == UserAreaKind::AnonymousMmap,
+                ));
+            }
+            (plan, spans)
         };
 
         // PTE 与数据帧始终成对释放。translate 为 None 的页是尚未 demand-fault 的
         // 预留页；它没有任何资源可回收，但仍必须从区域范围中移除。
         let mut vaddr = start;
         while vaddr < end {
+            // 本页的帧归谁：查所在区域。落在任何区域之外时保守按「不归还」处理。
+            let owned = spans
+                .iter()
+                .find(|(s, e, _)| *s <= vaddr && vaddr < *e)
+                .map(|(_, _, o)| *o)
+                .unwrap_or(false);
             if let Some(phys) = core.pt.translate(VirtAddr::new(vaddr)) {
                 core.pt.unmap(VirtAddr::new(vaddr))?;
                 // S1（SMP 审计）：归还物理帧前必须让**所有**核失效该翻译。
@@ -2252,7 +2273,9 @@ where
                 // 会合语义：`shootdown_one` 返回时各核均已 `invlpg`，故紧随其后
                 // 的 `deallocate_frame` 是安全的——这正是"等确认"不可省的原因。
                 PT::shootdown_one(vaddr);
-                deallocate_frame(PhysFrame::from_paddr_raw(phys.as_u64()));
+                if owned {
+                    deallocate_frame(PhysFrame::from_paddr_raw(phys.as_u64()));
+                }
             }
             vaddr += PAGE_SIZE;
         }
@@ -2640,7 +2663,7 @@ pub(crate) struct UnmapPlan {
 /// 为匿名 `munmap` 的 `[start, end)` 规划区域记账（**纯函数，可宿主测试**）。
 ///
 /// 语义（POSIX munmap 是**区间**语义，不是"一个区域"语义）：
-/// - 区间必须逐字节由 `AnonymousMmap` 区域覆盖且**无空洞**，否则 `NotFound`；
+/// - 区间必须逐字节由 `AnonymousMmap` **或 `FileMmap`** 区域覆盖且**无空洞**，否则 `NotFound`；
 ///   跨到别的区域类型（Fixed/Reserved/Stack/DeviceMmap/DmaBuffer）同样是
 ///   `NotFound`——那些区域不归匿名 munmap 管，生命周期由各自 API 负责；
 /// - 完整落在区间内的区域整段移除；
@@ -2655,7 +2678,14 @@ fn plan_anonymous_unmap(areas: &[UserArea], start: u64, end: u64) -> Result<Unma
         if a.end.as_u64() <= start || a.start.as_u64() >= end {
             continue;
         }
-        if a.kind != UserAreaKind::AnonymousMmap || a.size != PageSize::Size4K {
+        // **文件映射也归 munmap 管**（2026-12-23 修）：rtld 现在按页分类装载——只读页走
+        // `mmap_file_fixed`（`FileMmap`）、可写页走匿名映射，于是一个 `.so` 的地址区间里
+        // **两种区域交替出现**。只认 `AnonymousMmap` 时，`dlclose` 的整段 munmap 必然
+        // `NotFound`（实测：`munmap(0x10113a000, 12288) 失败: NotFound`）。
+        // 帧的所有权差别由调用方按区域类型处理，不影响「这段区间能不能 unmap」。
+        if !matches!(a.kind, UserAreaKind::AnonymousMmap | UserAreaKind::FileMmap)
+            || a.size != PageSize::Size4K
+        {
             return Err(Error::NotFound);
         }
         hit.push(i);
