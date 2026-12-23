@@ -4726,15 +4726,23 @@ fn sys_thread_spawn(frame: &mut SyscallFrame) -> u64 {
 /// 线程自身，与用户任选栈顶/堆地址同级，非安全边界）。返回 0。永不 Switched。
 fn sys_set_fs_base(frame: &mut SyscallFrame) -> u64 {
     let base = frame.a1;
-    // 内核 CPL0 写当前 CPU 的 FS base（wrmsr）；当前即运行本 syscall 的线程。
+    // **两步的顺序是不可交换的——这就是 TLS 一直失效的真根因（2026-12-23 定位）**。
+    //
+    // `mov fs, sel` 在长模式下会**按 GDT 描述符重新装载 FS.base**（用户数据段
+    // 描述符 base = 0）。因此「先 wrmsr、后装选择子」等于把刚写好的基址又清零。
+    // 现象极具误导性：内核里 wrmsr 后立刻 rdmsr 读到的**是正确的**，PCB 也存对了，
+    // 唯独用户态第一次 `fs:` 访问 #PF 在**地址 0**（err=0x4：用户态数据读、页不存在）。
+    //
+    // 正确顺序与 `scheduler::switch_apply_next` 完全一致：**先选择子，后 MSR**。
+    // 两次 rdmsr 留证，供日志确认「mov fs 确实把基址清了、wrmsr 之后才真正生效」。
     klib::info!("[diag] set_fs_base 到达 base=0x{:x}", base);
+    arch_x86_64::gdt::set_fs_user_selector(base != 0);
+    klib::info!("[diag] mov fs 后 read={:#x}", arch_x86_64::gdt::read_fs_base());
     arch_x86_64::gdt::write_fs_base(base);
     klib::info!("[diag] wrmsr 后 read={:#x}", arch_x86_64::gdt::read_fs_base());
-    // **基址与选择子必须成对**（2026-12-23）：用户态 `fs:` 访问要同时满足「选择子可用」
-    // 与「基址正确」。只写 MSR 而不置选择子时，进程若原本没有 PT_TLS（执行期视为
-    // `fs_base == 0` ⇒ 选择子为空），任何 `fs:` 访问都会失败。动态装载器在这里第一次
-    // 给进程建立 TLS，因此它必须自己把选择子打开。
-    arch_x86_64::gdt::set_fs_user_selector(base != 0);
+    // 选择子已在写 MSR **之前**装好（见上）。用户态 `fs:` 访问要同时满足「选择子可用」
+    // 与「基址正确」：进程若原本没有 PT_TLS（执行期视为 `fs_base == 0` ⇒ 空选择子），
+    // 任何 `fs:` 访问都会失败，所以动态装载器第一次给进程建立 TLS 时必须自己打开选择子。
     // **写进 PCB**：否则切回时用 PCB 里的旧值（0）覆盖 MSR（实测踩过）。
     let _ = sched_set_fs_base(base);
     pack_ok(0)
@@ -5540,6 +5548,31 @@ fn log_user_fatal(sig: u64, cr2: u64, frame: &arch_x86_64::interrupts::Interrupt
             );
         }
     }
+    // 第二条留证行：把**出错指令本身的字节**、用户栈指针、以及 fs_base 一起留下。
+    //
+    // 为什么需要：rip 落在一条指令**中间**时（实测 tlsapp2 崩在 libtlsdemo 的
+    // leaq 第 7 个字节上），只凭 rip 无法判断是「跳到半条指令上」还是「该地址上的
+    // 内存与文件不一致」——两者修法完全不同。字节码一打出来就能当场分辨：
+    // 与 llvm-objdump 的结果一致 → 映射正确，是执行流跑飞；不一致 → 装载写错。
+    // fs_base 则是 TLS 相关崩溃必须留证的一条（TLS 变量全走 %fs: 相对寻址）。
+    //
+    // 单独一行而不是拼进 [fatal]：现成的日志解析脚本按原格式抓取，不动它的契约。
+    let mut insn = [0u8; 8];
+    let mut have_insn = false;
+    if validate_user_range(frame.rip, 8, UserAccess::Read).is_ok() {
+        unsafe {
+            arch_x86_64::mmio::copy_from_user(insn.as_mut_ptr(), frame.rip, 8);
+        }
+        have_insn = true;
+    }
+    klib::info!(
+        "[fatal-insn] rip={:#x} insn={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x} readable={} rsp={:#x} fs_base={:#x}",
+        frame.rip,
+        insn[0], insn[1], insn[2], insn[3], insn[4], insn[5], insn[6], insn[7],
+        have_insn,
+        frame.rsp,
+        arch_x86_64::gdt::read_fs_base()
+    );
     klib::info!(
         "[fatal] user exception -> terminate: sig={} vector={} fault_addr={:#x} rip={:#x} ret={:#x} err={:#x} ({})",
         sig,
