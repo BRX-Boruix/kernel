@@ -1169,6 +1169,10 @@ pub extern "C" fn tick(frame: &mut InterruptFrame) {
         }
         if let Some(slot) = g.get_mut(&cur_pid) {
             slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
             slot.proc.set_state(TaskState::Ready);
             // EEVDF 记账：本进程刚用完一个时间片，按**其自身 nice 权重**折算累加。
             // 记在此处（持 cur 桶锁、已确认非 Exit）恰与「谁真的用了 CPU」对齐：
@@ -1527,6 +1531,10 @@ pub fn yield_now(frame: &mut InterruptFrame) -> SwitchOutcome {
         let mut g = proc_bucket_lock(cur_pid);
         if let Some(slot) = g.get_mut(&cur_pid) {
             slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
             slot.proc.set_state(TaskState::Ready);
             // EEVDF 记账：主动 yield 也消耗了一个时间片的 CPU 份额。
             // 若不计账，忙轮询式 yield 的进程可以无限让出而不积累 vruntime，
@@ -1883,6 +1891,10 @@ fn block_current_locked(
         }
         if let Some(slot) = gcur.get_mut(&cur_pid) {
             slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
             slot.proc.set_state(TaskState::Blocked);
             // 浮点归档不在此处执行：commit_next(prev=Some) 是唯一的 prev 现场快照点
             //（审计 R6-F3 附带消除双重 fxsave 冗余——两次 save 之间虽无内核代码触碰 XMM
@@ -2084,6 +2096,10 @@ pub fn block_for_event(frame: &mut InterruptFrame) -> SwitchOutcome {
         let mut g = proc_bucket_lock(cur_pid);
         if let Some(slot) = g.get_mut(&cur_pid) {
             slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
             fpu::save(&mut slot.fpu);
             slot.fs_base = gdt::read_fs_base();
             slot.proc.set_state(TaskState::Blocked);
@@ -2233,6 +2249,10 @@ pub fn block_for_input_event(
         let mut g = proc_bucket_lock(cur_pid);
         if let Some(slot) = g.get_mut(&cur_pid) {
             slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
             fpu::save(&mut slot.fpu);
             slot.fs_base = gdt::read_fs_base();
             slot.proc.set_state(TaskState::Blocked);
@@ -2441,6 +2461,10 @@ where
         let mut g = proc_bucket_lock(cur_pid);
         if let Some(slot) = g.get_mut(&cur_pid) {
             slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
             fpu::save(&mut slot.fpu);
             slot.fs_base = gdt::read_fs_base();
             slot.proc.set_state(TaskState::Blocked);
@@ -2830,6 +2854,10 @@ where
         let mut g = proc_bucket_lock(cur_pid);
         if let Some(slot) = g.get_mut(&cur_pid) {
             slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
             fpu::save(&mut slot.fpu);
             slot.fs_base = gdt::read_fs_base();
             slot.proc.set_state(TaskState::Blocked);
@@ -3418,6 +3446,10 @@ pub fn waitpid(target_pid: usize, frame: &mut InterruptFrame) -> Result<Waited, 
                         slot.waiting_for = Some(target_pid);
                         slot.proc.set_state(TaskState::Blocked);
                         slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
                     }
                 }
                 if park_for_waitpid(frame, cur) {
@@ -3660,6 +3692,10 @@ pub fn waitpid_timeout(
                     slot.waiting_for = Some(target_pid);
                     slot.proc.set_state(TaskState::Blocked);
                     slot.saved = *frame;
+            // fs_base 归档：**每一处保存现场都必须做**（2026-12-23）。
+            // 此前只有少数路径归档，导致用户经 `set_fs_base` 设的基址在**被抢占后**
+            // 被切回时用 PCB 里的陈旧值覆盖（动态装载器建立的 TLS 随即失效）。
+            slot.fs_base = gdt::read_fs_base();
                 }
             }
             let _ = park_for_waitpid(frame, cur);
