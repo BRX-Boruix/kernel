@@ -301,6 +301,9 @@ pub const SYS_TASK_THREAD_JOIN: u32 = crate::abi_generated::SYS_TASK_THREAD_JOIN
 /// 通常是本线程 mmap 的 `Tcb`）。返回 0。TASK 域扩展动词 0x07；双侧镜像（S13）：与 libsys
 /// `nr.rs::SYS_TASK_SET_FS_BASE` 同值、注释互指。
 pub const SYS_TASK_SET_FS_BASE: u32 = crate::abi_generated::SYS_TASK_SET_FS_BASE;
+/// `get_fs_base`：回读当前线程 `IA32_FS_BASE`（TASK | 0x10 —— **0x10 经查空闲**；
+/// 切勿用 `SET_FS_BASE + 1`，那是 0x38 = `SYS_TASK_GETTID`）。
+pub const SYS_TASK_GET_FS_BASE: u32 = crate::syscall::domain::TASK | 0x10;
 
 /// `gettid() -> tid`：返回调用线程自己的 pid（= 线程 id，threads.md T2-6）。在 BORUIX 中每线程
 /// = 一个 ProcEntry/pid；组长 pid == tgid、组员 pid == 其线程 id。POSIX 线程要经 gettid 查本线程 id；
@@ -4723,6 +4726,10 @@ fn sys_thread_spawn(frame: &mut SyscallFrame) -> u64 {
 /// rdmsr/wrmsr 负责，故下一次切出即自动归档进 `ProcEntry.fs_base`。用户传入的 `base` 是其自有
 /// `Tcb` 的地址（用户虚拟地址），属线程自有的每线程控制块，内核不校验有效性（写坏只影响调用
 /// 线程自身，与用户任选栈顶/堆地址同级，非安全边界）。返回 0。永不 Switched。
+fn sys_get_fs_base(_frame: &mut SyscallFrame) -> u64 {
+    pack_ok(arch_x86_64::gdt::read_fs_base())
+}
+
 fn sys_set_fs_base(frame: &mut SyscallFrame) -> u64 {
     let base = frame.a1;
     // 内核 CPL0 写当前 CPU 的 FS base（wrmsr）；当前即运行本 syscall 的线程。
@@ -6667,6 +6674,7 @@ fn dispatch(nr: u64, frame: &mut SyscallFrame) -> DispatchResult {
         SYS_TASK_THREAD_JOIN => sys_thread_join(frame),
         // set_fs_base：非阻塞，wrmsr 当前线程 FS base（T2-1 / 0x37）。
         SYS_TASK_SET_FS_BASE => done(sys_set_fs_base(frame)),
+        SYS_TASK_GET_FS_BASE => done(sys_get_fs_base(frame)),
         // gettid/getpid：非阻塞，返回本线程 pid / 组长 tgid（T2-6 / 0x38/0x39）。
         SYS_TASK_GETTID => done(sys_gettid(frame)),
         SYS_TASK_GETPID => done(sys_getpid(frame)),
