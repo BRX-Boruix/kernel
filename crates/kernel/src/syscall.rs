@@ -21,6 +21,7 @@ use mm::user_space::{USER_BASE, USER_TOP, UserAccess};
 
 use task::{
     Caps, current_proc_mut, ProcessIdentity,
+    scheduler::set_fs_base_pcb as sched_set_fs_base,
 };
 
 // ---------- 用户缓冲区资源边界（kernel1.md K7 / arch1.md AR1） ----------
@@ -4734,6 +4735,8 @@ fn sys_set_fs_base(frame: &mut SyscallFrame) -> u64 {
     // `fs_base == 0` ⇒ 选择子为空），任何 `fs:` 访问都会失败。动态装载器在这里第一次
     // 给进程建立 TLS，因此它必须自己把选择子打开。
     arch_x86_64::gdt::set_fs_user_selector(base != 0);
+    // **写进 PCB**：否则切回时用 PCB 里的旧值（0）覆盖 MSR（实测踩过）。
+    let _ = sched_set_fs_base(base);
     pack_ok(0)
 }
 
