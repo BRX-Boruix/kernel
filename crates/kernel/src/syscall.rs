@@ -4443,7 +4443,17 @@ fn sys_mmap(frame: &mut SyscallFrame) -> u64 {
                 }
             }
         }
+        // **留证**：本次文件映射里有多少页**命中页缓存**、多少页**新分配帧**。
+        //
+        // 这就是硬判据①「两个进程装载同一个 .so 时物理页增量≈一份」的直接读数：
+        // 第二个进程应当是「命中=N / 新增=0」。不打印就只能靠推理，而推理在上一轮
+        // 已经错过一次（把 0x2000 的差异归给装载器，实际是别的原因）。
+        let fresh_n = fresh.len();
         drop(fresh);
+        klib::info!(
+            "[fmap] 文件映射 off=0x{:x} pages={} 命中缓存={} 新增帧={}",
+            frame.a3, npages, npages - fresh_n, fresh_n
+        );
         let addr_space = proc.addr_space();
         // 帧归全局文件页表所有，映射失败**不退帧**（页仍在缓存里，下次可复用）。
         //
