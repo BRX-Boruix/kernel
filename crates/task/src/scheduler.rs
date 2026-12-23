@@ -5567,6 +5567,30 @@ pub mod test_hooks {
         true
     }
 
+    /// 把当前运行单元的 `fs_base` 写进它的 PCB（`ProcEntry.fs_base`）。
+    ///
+    /// **为什么需要**：`switch_apply_next` 每次切回都用 PCB 里的值恢复 MSR；若 PCB 仍是 0，
+    /// 用户经 `SYS_TASK_SET_FS_BASE` 设的基址会在第一次抢占后被覆盖掉（实测：
+    /// `wrmsr` 后立刻读回正确，程序访问 TLS 时却已是 0）。动态装载器建立 TLS 后必须能固化它。
+    ///
+    /// 锁序：先取 `run.current`（取完即释放），再持桶锁改槽——**不做嵌套**，
+    /// 避免与 `set_current`（桶锁 → run）形成相反的加锁顺序。
+    pub fn set_current_fs_base(base: u64) -> bool {
+        let cur = {
+            let run = run_mut(my_cpu_slot());
+            run.current
+        };
+        let Some(pid) = cur else { return false };
+        let mut g = proc_bucket_lock(pid);
+        match g.get_mut(&pid) {
+            Some(slot) => {
+                slot.fs_base = base;
+                true
+            }
+            None => false,
+        }
+    }
+
     // 已删除（2026-10-27）：`set_current_pid_unregistered`。
     //
     // 它曾用来让 `exit_current` 的 `run.current.expect(...)` 过关（修 M4.1 的
