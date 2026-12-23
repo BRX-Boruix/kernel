@@ -24,8 +24,13 @@ extern crate std;
 //   测试都依赖这一点）；
 // - 内核交叉编译目标（x86_64-unknown-none，target_os = "none"）才提供
 //   `#[global_allocator]` 与引导堆。
-#[cfg(any(test, target_os = "none"))]
 // 跨边界常量的**生成物**（源：tools/abi/constants.json）。数值勿手改——门禁会比对。
+//
+// **不设 cfg 门**（2026-12-24 修）：`error.rs::to_errno` 是**无条件**引用它的，
+// 而这条调用在任何目标上都要能编。此前本模块只在 `test` 或 `target_os = "none"` 下存在，
+// 于是「以依赖身份在宿主上编译 klib」（正是 `cargo test -p mm` 的形态）会报
+// `cannot find abi_generated in the crate root` —— 整条宿主单测链因此编不过。
+// 这个文件只有常量与纯函数，任何目标都能编，门控没有任何收益。
 pub mod abi_generated;
 pub mod allocator;
 pub mod collections;

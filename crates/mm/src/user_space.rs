@@ -3031,6 +3031,52 @@ mod anonymous_unmap_plan_tests {
             Err(Error::NotFound)
         ));
     }
+
+    fn file_area(start: u64, end: u64, flags: PageFlags) -> UserArea {
+        UserArea {
+            kind: UserAreaKind::FileMmap,
+            ..anon(start, end, flags)
+        }
+    }
+
+    fn device_area(start: u64, end: u64, flags: PageFlags) -> UserArea {
+        UserArea {
+            kind: UserAreaKind::DeviceMmap,
+            ..anon(start, end, flags)
+        }
+    }
+
+    /// **被 rtld 按页分类装载过的 `.so` 就是这个形态**：只读页走文件映射（`FileMmap`）、
+    /// 可写页与段间空隙走匿名映射，两类区域在地址上**交替**出现，随后 `dlclose` 整段 munmap。
+    ///
+    /// 旧实现只认 `AnonymousMmap`，于是这条路径必然 `NotFound`
+    /// （实测：`munmap(0x10113a000, 12288) 失败: NotFound`，dlclose 永远卸不掉）。
+    /// 这条单测就是把那个 bug 钉在宿主上，不必再靠 QEMU 撞。
+    #[test]
+    fn mixed_anon_and_file_mapping_range_is_accepted() {
+        let a = [
+            anon(0x1000, 0x2000, rx()),
+            file_area(0x2000, 0x4000, rx()),
+            anon(0x4000, 0x5000, rw()),
+        ];
+        let p = plan_anonymous_unmap(&a, 0x1000, 0x5000).expect("匿名+文件混合区间必须接受");
+        assert_eq!(p.remove, vec![2, 1, 0], "按下标降序");
+        assert!(p.keep.is_empty());
+    }
+
+    /// 允许 `FileMmap` **不等于**放宽到所有类型：设备映射的生命周期由各自 API 管，
+    /// 混进 munmap 区间仍然必须是 `NotFound`（否则会 unmap 掉别人的 MMIO）。
+    #[test]
+    fn device_area_in_range_is_still_rejected() {
+        let a = [
+            anon(0x1000, 0x2000, rw()),
+            device_area(0x2000, 0x3000, rw()),
+        ];
+        assert!(matches!(
+            plan_anonymous_unmap(&a, 0x1000, 0x3000),
+            Err(Error::NotFound)
+        ));
+    }
 }
 
 /// 向上对齐到页（4KB）。溢出安全版（审计 B4）：`v` 接近 u64::MAX 时裸
