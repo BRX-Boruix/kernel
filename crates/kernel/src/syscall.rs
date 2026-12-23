@@ -4727,6 +4727,11 @@ fn sys_set_fs_base(frame: &mut SyscallFrame) -> u64 {
     let base = frame.a1;
     // 内核 CPL0 写当前 CPU 的 FS base（wrmsr）；当前即运行本 syscall 的线程。
     arch_x86_64::gdt::write_fs_base(base);
+    // **基址与选择子必须成对**（2026-12-23）：用户态 `fs:` 访问要同时满足「选择子可用」
+    // 与「基址正确」。只写 MSR 而不置选择子时，进程若原本没有 PT_TLS（执行期视为
+    // `fs_base == 0` ⇒ 选择子为空），任何 `fs:` 访问都会失败。动态装载器在这里第一次
+    // 给进程建立 TLS，因此它必须自己把选择子打开。
+    arch_x86_64::gdt::set_fs_user_selector(base != 0);
     pack_ok(0)
 }
 
