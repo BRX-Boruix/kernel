@@ -3537,7 +3537,19 @@ fn reap_zombie_child_in(
     Some((victim, code))
 }
 
+/// 调用者所属线程组的 tgid（找不到则回落到自身 pid）。
+///
+/// POSIX：**同组任一线程都能 waitpid 本组的子进程**；而子进程的 `ppid` 记的是 spawn
+/// 时的 pid（通常是组长）。故判「是不是我的孩子」要同时认 pid 与 tgid。
+fn caller_tgid(cur: usize) -> usize {
+    proc_bucket_lock(cur)
+        .get(&cur)
+        .map(|e| e.proc.tgid())
+        .unwrap_or(cur)
+}
+
 fn waitpid_probe(cur: usize, target_pid: usize) -> Result<Waited, Error> {
+    let tgid = caller_tgid(cur);
     if target_pid == WAIT_ANY {
         // 扫描所有直接子进程：首个 zombie 即收割（与 inner 的 R1 口径一致：
         // 排除组员——组员 ppid==组长但不是进程子）。
@@ -3545,7 +3557,14 @@ fn waitpid_probe(cur: usize, target_pid: usize) -> Result<Waited, Error> {
         // （原实现"扫描后释放锁再收割"有跨核竞态窗口，见 reap_zombie_child_in 的注释。）
         for bucket in PROCESSES.iter() {
             let mut gi = bucket.lock();
-            if let Some((pid, code)) = reap_zombie_child_in(cur, &mut gi) {
+            let hit = reap_zombie_child_in(cur, &mut gi).or_else(|| {
+                if tgid != cur {
+                    reap_zombie_child_in(tgid, &mut gi)
+                } else {
+                    None
+                }
+            });
+            if let Some((pid, code)) = hit {
                 return Ok(Waited::Reaped { pid, code });
             }
         }
@@ -3554,7 +3573,7 @@ fn waitpid_probe(cur: usize, target_pid: usize) -> Result<Waited, Error> {
             let mut found = false;
             for bucket in PROCESSES.iter() {
                 let gi = bucket.lock();
-                if gi.iter().any(|(p, e)| e.proc.tgid() == *p && e.ppid == cur) {
+                if gi.iter().any(|(p, e)| e.proc.tgid() == *p && (e.ppid == cur || e.ppid == tgid)) {
                     found = true;
                     break;
                 }
@@ -3573,7 +3592,7 @@ fn waitpid_probe(cur: usize, target_pid: usize) -> Result<Waited, Error> {
     }
     let is_mine = {
         let gi = proc_bucket_lock(target_pid);
-        matches!(gi.get(&target_pid), Some(e) if e.ppid == cur)
+        matches!(gi.get(&target_pid), Some(e) if e.ppid == cur || e.ppid == tgid)
     };
     if !is_mine {
         // POSIX：pid 不存在或不是本进程的子进程 ⇒ **ECHILD**（登记项⑧）。
@@ -3581,6 +3600,11 @@ fn waitpid_probe(cur: usize, target_pid: usize) -> Result<Waited, Error> {
     }
     if let Some((pid, code)) = reap_child_locked(cur, target_pid) {
         return Ok(Waited::Reaped { pid, code });
+    }
+    if tgid != cur {
+        if let Some((pid, code)) = reap_child_locked(tgid, target_pid) {
+            return Ok(Waited::Reaped { pid, code });
+        }
     }
     Err(Error::WouldBlock)
 }
