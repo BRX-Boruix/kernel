@@ -3517,11 +3517,12 @@ fn blocked_wakeable_for(target_pid: usize, cur: usize) -> bool {
 /// 且同样在桶锁内进行——**不引入新的锁序**。
 fn reap_zombie_child_in(
     cur: usize,
+    tgid: usize,
     gc: &mut BTreeMap<usize, Box<ProcEntry>>,
 ) -> Option<(usize, u64)> {
     let mut victim: Option<usize> = None;
     for (p, e) in gc.iter() {
-        if e.proc.tgid() == *p && e.ppid == cur && e.proc.state() == TaskState::Exit {
+        if e.proc.tgid() == *p && (e.ppid == cur || e.ppid == tgid) && e.proc.state() == TaskState::Exit {
             victim = Some(*p);
             break;
         }
@@ -3557,14 +3558,7 @@ fn waitpid_probe(cur: usize, target_pid: usize) -> Result<Waited, Error> {
         // （原实现"扫描后释放锁再收割"有跨核竞态窗口，见 reap_zombie_child_in 的注释。）
         for bucket in PROCESSES.iter() {
             let mut gi = bucket.lock();
-            let hit = reap_zombie_child_in(cur, &mut gi).or_else(|| {
-                if tgid != cur {
-                    reap_zombie_child_in(tgid, &mut gi)
-                } else {
-                    None
-                }
-            });
-            if let Some((pid, code)) = hit {
+            if let Some((pid, code)) = reap_zombie_child_in(cur, tgid, &mut gi) {
                 return Ok(Waited::Reaped { pid, code });
             }
         }
@@ -3875,6 +3869,8 @@ fn waitpid_inner(
     target_pid: usize,
     mut frame: Option<&mut InterruptFrame>,
 ) -> Result<Waited, Error> {
+    // POSIX：同组任一线程都能 waitpid 本组子进程（子进程 ppid 记的是 spawn 时的 pid）。
+    let tgid = caller_tgid(cur);
     // ---- WAIT_ANY（等待任意子进程）分支 ----
     if target_pid == WAIT_ANY {
         // 1. 扫描所有子进程，如有 zombie 则**在同一临界区内**收割（取第一个）。
@@ -3884,7 +3880,7 @@ fn waitpid_inner(
         //      于是 reap 返回 None 而调用点 .expect() **panic 内核**。）
         for bucket in PROCESSES.iter() {
             let mut gi = bucket.lock();
-            if let Some((pid, code)) = reap_zombie_child_in(cur, &mut gi) {
+            if let Some((pid, code)) = reap_zombie_child_in(cur, tgid, &mut gi) {
                 return Ok(Waited::Reaped { pid, code });
             }
         }
@@ -3895,7 +3891,7 @@ fn waitpid_inner(
                 let gi = bucket.lock();
                 // R1：has_children 同样排除组员（组员不是 WAIT_ANY 可等的进程子；否则组长
                 // 仅有组员时会被误判"有子进程"而走进永久阻塞路径）。
-                if gi.iter().any(|(p, e)| e.proc.tgid() == *p && e.ppid == cur) {
+                if gi.iter().any(|(p, e)| e.proc.tgid() == *p && (e.ppid == cur || e.ppid == tgid)) {
                     found = true;
                     break;
                 }
@@ -3918,7 +3914,7 @@ fn waitpid_inner(
         // 只能等待自己的直接子进程（无界 pid：存在性以目标是否在册为准）。
         let is_mine = {
             let gi = proc_bucket_lock(target_pid);
-            matches!(gi.get(&target_pid), Some(e) if e.ppid == cur)
+            matches!(gi.get(&target_pid), Some(e) if e.ppid == cur || e.ppid == tgid)
         };
         if !is_mine {
             // POSIX：pid 不存在或不是本进程的子进程 ⇒ **ECHILD**（登记项⑧）。
@@ -4017,13 +4013,14 @@ fn waitpid_inner(
         true
     } else if target_pid == WAIT_ANY {
         // WAIT_ANY：任一直接子进程「注册了等待源」即可（见下方判据说明）。
+        let tgid_w = caller_tgid(cur);
         let mut ok = false;
         for bucket in PROCESSES.iter() {
             let gi = bucket.lock();
             for (p, e) in gi.iter() {
                 // **必须**用 `_parts` 形态：此处已持桶锁，再取同桶锁会自锁
                 // （S21 显式并发；实测 panic 见 `blocked_wakeable_parts` 注释）。
-                if e.proc.tgid() == *p && e.ppid == cur {
+                if e.proc.tgid() == *p && (e.ppid == cur || e.ppid == tgid_w) {
                     if blocked_wakeable_parts(
                         *p,
                         e.proc.state() != TaskState::Exit,
