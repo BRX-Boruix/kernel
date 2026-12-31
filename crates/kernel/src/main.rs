@@ -1538,6 +1538,7 @@ fn start_init() -> ! {
     };
     let pid = match task::spawn_with_ppid_fds(
         0, "init.elf", loaded.entry, loaded.user_stack_top, us, trampoline, None, task::ProcessIdentity::system(1),
+        None,
     ) {
         Ok(p) => p,
         Err(e) => {

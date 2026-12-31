@@ -33,6 +33,8 @@ pub struct SyscallFrame {
     pub a4: u64,
     /// 参数 5。
     pub a5: u64,
+    /// 参数 6（x86-64 的 r9）。
+    pub a6: u64,
     /// 分发入口写回的结果（Switched 时无意义）。
     pub result: u64,
     /// 是否已切换到另一进程现场。

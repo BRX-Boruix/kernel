@@ -91,3 +91,4 @@ pub const PATH_MAX: usize = 4096;
 pub const FLOCK_CMD_SHARED: u64 = 0;
 pub const FLOCK_CMD_EXCLUSIVE: u64 = 1;
 pub const FLOCK_CMD_UNLOCK: u64 = 2;
+pub const SPAWN_INHERIT: u64 = 18446744073709551615;

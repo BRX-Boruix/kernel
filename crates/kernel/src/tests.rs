@@ -2118,7 +2118,8 @@ pub fn test_task_derive_e2e() {
         a3,
         a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
         a5: 0,
-        result: 0,
+                    a6: 0,
+            result: 0,
         switched: false,
         arch_frame: (&mut ifr as *mut InterruptFrame) as usize,
         aux_pid: 0,
@@ -2504,7 +2505,8 @@ pub fn test_derive_multithreaded_parent_rejected() {
         // derive 只用 a1..a3（a4..a6 保留），故 a4 取 0，不编造一个假参数。
         a4: 0,
         a5: 0,
-        result: 0,
+                    a6: 0,
+            result: 0,
         switched: false,
         arch_frame: (&mut ifr as *mut InterruptFrame) as usize,
         aux_pid: 0,
@@ -4853,6 +4855,7 @@ pub fn test_syscall_munmap() {
             a3: 0,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -4998,6 +5001,7 @@ pub fn test_syscall_usercopy_faults() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -5292,6 +5296,7 @@ pub fn test_syscall_seq_large_io() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -5420,6 +5425,7 @@ pub fn test_syscall_entry_update() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -5606,6 +5612,7 @@ pub fn test_syscall_pipe() {
             a3,
             a4,
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -5646,7 +5653,8 @@ pub fn test_syscall_pipe() {
         a3,
         a4,
         a5: 0,
-        result: 0,
+                    a6: 0,
+            result: 0,
         switched: false,
         arch_frame: (&mut ifr as *mut InterruptFrame) as usize,
         aux_pid: 0,
@@ -5914,6 +5922,7 @@ pub fn test_syscall_entry_read_json() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -6189,6 +6198,7 @@ pub fn test_syscall_entry_create_kind() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -6353,6 +6363,7 @@ pub fn test_syscall_driver_query_unregister() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -6584,6 +6595,7 @@ pub fn test_syscall_memory_map_shared() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -6697,6 +6709,7 @@ pub fn test_syscall_memquery_and_stdin_busy() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -6798,7 +6811,8 @@ pub fn test_syscall_memquery_and_stdin_busy() {
         a3: 16,
         a4: u64::MAX, // STREAM_OFFSET_CURRENT
         a5: 0,
-        result: 0,
+                    a6: 0,
+            result: 0,
         switched: false,
         arch_frame: &mut rd_arch as *mut _ as usize,
         aux_pid: 0,
@@ -6861,6 +6875,7 @@ pub fn test_syscall_std_stream_close() {
             a3: 0,
             a4: 0,
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -9056,6 +9071,7 @@ pub fn test_driver_dma_buf() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2: 0, a3: 0, a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -10162,6 +10178,7 @@ pub fn test_signal_foundation() {
             spawn_tp,
             None,
             task::process::ProcessIdentity::default_user(),
+            None,
         )
         .expect("spawn with restorer");
         // 经调度器 test_hooks 探针读回该进程 trampoline。
@@ -10200,6 +10217,7 @@ pub fn test_signal_foundation() {
             0,
             None,
             task::process::ProcessIdentity::default_user(),
+            None,
         )
         .expect("spawn child of cwd-dad");
         assert_eq!(
@@ -10223,6 +10241,7 @@ pub fn test_signal_foundation() {
             0,
             None,
             task::process::ProcessIdentity::default_user(),
+            None,
         )
         .expect("spawn bootstrap child");
         assert_eq!(
@@ -10502,6 +10521,7 @@ pub fn test_identity_set_and_query() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2, a3, a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -10649,6 +10669,7 @@ pub fn test_volume_domain_cap_gate() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2, a3, a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -10761,6 +10782,7 @@ pub fn test_ace_inheritance_e2e() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2, a3, a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -10908,6 +10930,7 @@ pub fn test_chown_preserves_explicit_aces() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2, a3, a4, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -11053,6 +11076,7 @@ pub fn test_ace_abi_roundtrip() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2, a3, a4, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -11343,6 +11367,7 @@ pub fn test_dir_traverse_execute_check() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2, a3, a4, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -12109,6 +12134,7 @@ pub fn test_read_telemetry_counters() {
             a3: 0,   // len == 0：保证纯 Done 路径，无真实 IO
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -15605,6 +15631,7 @@ pub fn test_sync_syscalls() {
             a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 },
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -15858,6 +15885,7 @@ pub fn test_cap_system_gate() {
             nr: nr as u64,
             a1, a2, a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0,
             aux_pid: 0,
         }
@@ -16112,6 +16140,7 @@ pub fn test_access_enforcement_matrix() {
             nr: nr as u64,
             a1, a2, a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0,
             aux_pid: 0,
         }
@@ -16452,6 +16481,7 @@ pub fn test_stat_owner_fields() {
             nr: nr as u64,
             a1, a2, a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0,
             aux_pid: 0,
         }
@@ -16709,6 +16739,7 @@ pub fn test_chown_e2e() {
             nr: nr as u64,
             a1, a2, a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0,
             aux_pid: 0,
         }
@@ -16945,6 +16976,7 @@ pub fn test_ace_e2e() {
             nr: nr as u64,
             a1, a2, a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0,
             aux_pid: 0,
         }
@@ -17142,6 +17174,7 @@ pub fn test_driver_uio_privilege_gate() {
             nr: nr as u64,
             a1, a2, a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0,
             aux_pid: 0,
         }
@@ -17233,6 +17266,7 @@ pub fn test_audio_attach_privilege_gate() {
             nr: nr as u64,
             a1, a2, a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0,
             aux_pid: 0,
         }
@@ -17557,6 +17591,7 @@ pub fn test_flock_syscall() {
             nr: nr as u64,
             a1, a2, a3,
             a4: if nr == crate::syscall::SYS_MEMORY_MAP { mm::user_space::PROT_DEFAULT } else { 0 }, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0,
             aux_pid: 0,
         }
@@ -18127,6 +18162,7 @@ pub fn test_groups_and_named_gid() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2, a3, a4, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -18264,6 +18300,7 @@ pub fn test_shadow_file_separation() {
         SyscallFrame {
             nr: nr as u64,
             a1, a2, a3, a4, a5: 0,
+                        a6: 0,
             result: 0, switched: false, arch_frame: 0, aux_pid: 0,
         }
     }
@@ -18425,6 +18462,7 @@ pub fn test_login_capability_set() {
             a3,
             a4,
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -18586,6 +18624,7 @@ pub fn test_login_downgrade_path() {
             a3,
             a4,
             a5: 0,
+                        a6: 0,
             result: 0,
             switched: false,
             arch_frame: 0,
@@ -18890,7 +18929,8 @@ pub fn test_task_exec() {
         a3: 0,
         a4,
         a5,
-        result: 0,
+                    a6: 0,
+            result: 0,
         switched: false,
         aux_pid: 0,
         arch_frame: (ifr as *mut InterruptFrame) as usize,

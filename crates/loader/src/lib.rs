@@ -359,6 +359,12 @@ pub(crate) mod raw {
     /// auxv 槽类型：可执行文件名（与 Linux 的 `AT_EXECFN` 同值 31）。
     pub const AT_EXECFN: u64 = klib::abi_generated::AT_EXECFN;
 
+    /// auxv 槽类型：**argv 数组模式**标记（值恒 1）。
+    ///
+    /// 给了 argv 数组时内核才写这一对：消费端据此把 `argv[0..argc)` 当**精确参数**
+    /// （argv[0] = 程序名，不拆词）。旧形态（整条命令行）没有这一对。
+    pub const AT_ARGV_MODE: u64 = klib::abi_generated::AT_ARGV_MODE;
+
     /// auxv 终结槽类型（值恒 0）。
     pub const AT_NULL: u64 = klib::abi_generated::AT_NULL;
 
@@ -416,10 +422,13 @@ pub(crate) mod raw {
     /// **不含程序名**（shell 已剥首词）。切分由用户程序完成。
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct EntryBlock {
-        /// `[rsp + 0x00]`：参数计数（有命令行 = 1，无 = 0）。
+        /// `[rsp + 0x00]`：参数计数。
         pub argc: u64,
-        /// `[rsp + 0x08]`：指向整条命令行字符串（NUL 结尾）；无命令行时为 0。
-        pub argv0: u64,
+        /// `argv[0..argc)` 的指针值（指向字符串区内的串）。
+        ///
+        /// 旧形态（未给 argv 数组）：至多一项 = 整条命令行字符串。
+        /// 新形态（给了 argv 数组）：逐项就是参数本身（`argv[0]` = 程序名）。
+        pub argv: alloc::vec::Vec<u64>,
         /// envp 槽位值（逐项指向环境串），位于 `argv[argc]` 的 NULL 终结槽之后。
         ///
         /// 布局（ABI v2）：`argc, argv[0..argc), NULL, envp[0..envc), NULL`——
@@ -456,6 +465,7 @@ pub(crate) mod raw {
         prog_name: Option<&[u8]>,
         env: &[&[u8]],
         aux: Option<AuxvInfo>,
+        argv: Option<&[&[u8]]>,
     ) -> Result<EntryBlock, Error> {
         if cmd_len > MAX_CMDLINE_BYTES {
             return Err(Error::ArgListTooLong);
@@ -473,10 +483,34 @@ pub(crate) mod raw {
         if env_bytes > MAX_ENV_BYTES {
             return Err(Error::ArgListTooLong);
         }
-
-        let argc: usize = if cmd_len == 0 { 0 } else { 1 };
+        // argv 数组与旧命令行**二选一**：同时给是调用方搞错了，如实拒绝。
+        if argv.is_some() && cmd_len != 0 {
+            return Err(Error::InvalidParam);
+        }
+        // argv 数组的字符串总预算沿用 MAX_CMDLINE_BYTES（同一份字符串区）。
+        let argv_bytes = match argv {
+            Some(items) => items
+                .iter()
+                .try_fold(0usize, |acc, a| acc.checked_add(a.len() + 1))
+                .ok_or(Error::OutOfRange)?,
+            None => 0,
+        };
+        if argv_bytes > MAX_CMDLINE_BYTES {
+            return Err(Error::ArgListTooLong);
+        }
+        let argc: usize = match argv {
+            Some(items) => items.len(),
+            None => {
+                if cmd_len == 0 {
+                    0
+                } else {
+                    1
+                }
+            }
+        };
         // auxv 对：程序名（可选，1 对）+ 动态链接五项（有解释器时，5 对）+ 终结项（1 对）。
         let auxv_pairs = (if prog_name.is_some() { 1 } else { 0 })
+            + (if argv.is_some() { 1 } else { 0 })
             + (if aux.is_some() { 5 } else { 0 })
             + 1;
         // 字数组：argc + argv[0..argc) + NULL + envp[0..envc) + NULL + auxv 对。
@@ -490,8 +524,26 @@ pub(crate) mod raw {
             .ok_or(Error::OutOfRange)?;
         let rsp = raw_rsp & !15u64;
 
-        // 字符串区排布：命令行（含 NUL）→ 程序名（含 NUL）→ 环境串（各自含 NUL）。
-        let mut off = (cmd_len + if cmd_len == 0 { 0 } else { 1 }) as u64;
+        // 字符串区排布：argv 串（或命令行）→ 程序名（含 NUL）→ 环境串（各自含 NUL）。
+        let mut off = 0u64;
+        let mut argv_ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        match argv {
+            Some(items) => {
+                argv_ptrs
+                    .try_reserve(items.len())
+                    .map_err(|_| Error::OutOfMemory)?;
+                for it in items {
+                    argv_ptrs.push(str_base + off);
+                    off += (it.len() + 1) as u64;
+                }
+            }
+            None => {
+                if cmd_len > 0 {
+                    argv_ptrs.push(str_base);
+                    off += (cmd_len + 1) as u64;
+                }
+            }
+        }
         let prog_name_offset = match prog_name {
             Some(p) => {
                 let o = off;
@@ -516,7 +568,7 @@ pub(crate) mod raw {
         let _ = envp_first;
         Ok(EntryBlock {
             argc: argc as u64,
-            argv0: if cmd_len == 0 { 0 } else { str_base },
+            argv: argv_ptrs,
             envp,
             env_offsets,
             prog_name: prog_name_offset.map(|o| str_base + o),
@@ -1006,25 +1058,47 @@ pub(crate) mod raw {
 
         #[test]
         fn entry_block_points_argv0_at_whole_cmdline() {
-            let b = entry_block(TEST_STACK_TOP, 5, None, &[], None).expect("5 字节命令行应被接受");
+            let b = entry_block(TEST_STACK_TOP, 5, None, &[], None, None).expect("5 字节命令行应被接受");
             assert_eq!(b.argc, 1, "有命令行时 argc 恒为 1（不拆词）");
             assert_eq!(
-                b.argv0,
+                b.argv[0],
                 TEST_STACK_TOP - STR_OFF as u64,
                 "argv[0] 指向整条命令行字符串区首址，不是程序名"
             );
             assert!(b.envp.is_empty(), "空环境：envp 无槽位");
             // 字数组（argc + argv[0] + NULL + envp NULL = 32 字节，空环境）整体位于
             // 字符串区**之下**，且与 System V 的 16 字节入口对齐要求相容。
-            assert!(b.rsp + 32 <= b.argv0, "字数组不得与字符串区重叠");
+            assert!(b.rsp + 32 <= b.argv[0], "字数组不得与字符串区重叠");
             assert_eq!(b.rsp % 16, 0, "entry 处 rsp 须 16 字节对齐");
         }
 
         #[test]
+        fn entry_block_argv_array_mode_is_exact() {
+            let argv: [&[u8]; 3] = [b"prog", b"a b", b"c"];
+            let b = entry_block(TEST_STACK_TOP, 0, Some(b"prog"), &[], None, Some(&argv))
+                .expect("argv 数组应被接受");
+            assert_eq!(b.argc, 3, "argc = 数组条数");
+            assert_eq!(b.argv.len(), 3);
+            let str_base = TEST_STACK_TOP - STR_OFF as u64;
+            assert_eq!(b.argv[0], str_base, "argv[0] 指向第一项串");
+            assert_eq!(b.argv[1], str_base + 5, "第二项紧随第一项（含 NUL）");
+            assert_eq!(b.argv[2], str_base + 5 + 4, "第三项紧随第二项（含 NUL）");
+        }
+
+        #[test]
+        fn entry_block_rejects_cmdline_and_argv_together() {
+            let argv: [&[u8]; 1] = [b"x"];
+            assert_eq!(
+                entry_block(TEST_STACK_TOP, 3, None, &[], None, Some(&argv)),
+                Err(Error::InvalidParam)
+            );
+        }
+
+        #[test]
         fn entry_block_without_cmdline_has_zero_argc() {
-            let b = entry_block(TEST_STACK_TOP, 0, None, &[], None).expect("空命令行合法");
+            let b = entry_block(TEST_STACK_TOP, 0, None, &[], None, None).expect("空命令行合法");
             assert_eq!(b.argc, 0, "无命令行时 argc 槽为 0");
-            assert_eq!(b.argv0, 0, "无命令行时 argv[0] 槽为 0");
+            assert!(b.argv.is_empty(), "无命令行时没有 argv 槽");
             // ABI v2 起布局**统一**（不再有"第三字越出栈顶页"的特例）：空命令行下字数组
             // 仍是 argc + argv NULL + envp NULL，故 envp 定位规则对两种 argc 一致。
             let str_base = TEST_STACK_TOP - STR_OFF as u64;
@@ -1035,32 +1109,32 @@ pub(crate) mod raw {
         #[test]
         fn entry_block_accepts_capacity_limit_and_rejects_beyond() {
             // MAX_CMDLINE_BYTES 是命令行长度上限（不含 NUL 终止符）：恰满可交付。
-            assert!(entry_block(TEST_STACK_TOP, MAX_CMDLINE_BYTES, None, &[], None).is_ok());
+            assert!(entry_block(TEST_STACK_TOP, MAX_CMDLINE_BYTES, None, &[], None, None).is_ok());
             // 超一字节即显式拒绝——绝不截断后把裁剪过的命令行伪装成完整交付（LA3/KM5）。
             assert_eq!(
-                entry_block(TEST_STACK_TOP, MAX_CMDLINE_BYTES + 1, None, &[], None),
+                entry_block(TEST_STACK_TOP, MAX_CMDLINE_BYTES + 1, None, &[], None, None),
                 Err(Error::ArgListTooLong)
             );
             // 3P4-2 行为锚点：**旧上限（511）必须已解除**——512..=MAX 之间一律可交付。
             // 若只改了常量而没改契约，本断言先红（文档漂移/实现回退在此暴露）。
             assert!(
-                entry_block(TEST_STACK_TOP, 0x1FF + 1, None, &[], None).is_ok(),
+                entry_block(TEST_STACK_TOP, 0x1FF + 1, None, &[], None, None).is_ok(),
                 "511 字节旧上限必须已解除（3P4-2）"
             );
-            assert!(entry_block(TEST_STACK_TOP, 4096, None, &[], None).is_ok());
+            assert!(entry_block(TEST_STACK_TOP, 4096, None, &[], None, None).is_ok());
         }
 
         #[test]
         fn entry_block_rejects_stack_top_underflow() {
             // 栈顶小到放不下参数块/字符串区时必须显式报错，不得回绕出巨地址。
-            assert!(entry_block(0, 1, None, &[], None).is_err());
-            assert!(entry_block(RSP_OFF_MIN as u64 - 1, 1, None, &[], None).is_err());
+            assert!(entry_block(0, 1, None, &[], None, None).is_err());
+            assert!(entry_block(RSP_OFF_MIN as u64 - 1, 1, None, &[], None, None).is_err());
         }
 
         #[test]
         fn entry_block_lays_out_envp_after_argv() {
             let env: [&[u8]; 2] = [b"PATH=/programs", b"HOME=/"];
-            let b = entry_block(TEST_STACK_TOP, 5, None, &env, None).expect("带环境应被接受");
+            let b = entry_block(TEST_STACK_TOP, 5, None, &env, None, None).expect("带环境应被接受");
             assert_eq!(b.argc, 1);
             assert_eq!(b.envp.len(), 2, "envp 槽位数 = 环境条数");
             let str_base = TEST_STACK_TOP - STR_OFF as u64;
@@ -1089,7 +1163,7 @@ pub(crate) mod raw {
         #[test]
         fn entry_block_lays_out_execfn_auxv_after_envp() {
             let env: [&[u8]; 1] = [b"PATH=/programs"];
-            let b = entry_block(TEST_STACK_TOP, 5, Some(b"tlsdemo"), &env).expect("带程序名应被接受");
+            let b = entry_block(TEST_STACK_TOP, 5, Some(b"tlsdemo"), &env, None, None).expect("带程序名应被接受");
             let str_base = TEST_STACK_TOP - STR_OFF as u64;
             let execfn = b.prog_name.expect("有程序名时 AT_EXECFN 值必须存在");
             assert_eq!(execfn, str_base + b.prog_name_offset.unwrap());
@@ -1100,18 +1174,18 @@ pub(crate) mod raw {
             assert!(b.rsp + 72 <= str_base, "字数组（9 字）必须整体在字符串区之下");
             assert_eq!(b.rsp % 16, 0, "entry 处 rsp 须 16 字节对齐");
             // **语义锚点**：程序名指针不得等于 argv[0]——后者指向整条命令行，含义不得改变。
-            assert_ne!(execfn, b.argv0, "AT_EXECFN 与 argv[0] 必须是不同的串");
+            assert_ne!(execfn, b.argv[0], "AT_EXECFN 与 argv[0] 必须是不同的串");
         }
 
         #[test]
         fn entry_block_rejects_prog_name_over_limit() {
             let big = alloc::vec![b'n'; MAX_PROG_NAME_BYTES + 1];
             assert_eq!(
-                entry_block(TEST_STACK_TOP, 0, Some(&big), &[], None),
+                entry_block(TEST_STACK_TOP, 0, Some(&big), &[], None, None),
                 Err(Error::ArgListTooLong)
             );
             let exact = alloc::vec![b'n'; MAX_PROG_NAME_BYTES];
-            assert!(entry_block(TEST_STACK_TOP, 0, Some(&exact), &[], None).is_ok());
+            assert!(entry_block(TEST_STACK_TOP, 0, Some(&exact), &[], None, None).is_ok());
         }
 
         #[test]
@@ -1119,20 +1193,20 @@ pub(crate) mod raw {
             // 条数超限 → 显式拒绝（**绝不静默丢弃**环境变量，与命令行不截断同政策）。
             let many: alloc::vec::Vec<&[u8]> = alloc::vec![&b"K=V"[..]; MAX_ENV_COUNT + 1];
             assert_eq!(
-                entry_block(TEST_STACK_TOP, 0, None, &many, None),
+                entry_block(TEST_STACK_TOP, 0, None, &many, None, None),
                 Err(Error::ArgListTooLong)
             );
             // 字节数超限 → 同样显式拒绝。
             let big = alloc::vec![b'x'; MAX_ENV_BYTES];
             let over: [&[u8]; 1] = [&big];
             assert_eq!(
-                entry_block(TEST_STACK_TOP, 0, None, &over, None),
+                entry_block(TEST_STACK_TOP, 0, None, &over, None, None),
                 Err(Error::ArgListTooLong)
             );
             // 边界内侧（恰满字节预算）可交付。
             let exact = alloc::vec![b'y'; MAX_ENV_BYTES - 1];
             let ok: [&[u8]; 1] = [&exact];
-            assert!(entry_block(TEST_STACK_TOP, 0, None, &ok, None).is_ok());
+            assert!(entry_block(TEST_STACK_TOP, 0, None, &ok, None, None).is_ok());
         }
 
         // ---- classify_phdr：程序头类型的装载处置 ----
@@ -1235,10 +1309,11 @@ pub(crate) mod raw {
 // 这是刻意的门面：raw 模块本身保持 crate 私有，只放行这一个接口。
 pub use raw::ImageSource;
 
+#[cfg(feature = "user-space")]
 mod backend {
     use super::raw::ImageSource;
     use super::raw::{
-        AT_BASE, AT_ENTRY, AT_EXECFN, AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, MAX_CMDLINE_BYTES,
+        AT_ARGV_MODE, AT_BASE, AT_ENTRY, AT_EXECFN, AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, MAX_CMDLINE_BYTES,
         MAX_ENV_BYTES, MAX_ENV_COUNT, MAX_PROG_NAME_BYTES,
         PhdrClass, RSP_OFF_MIN, STR_OFF, SegmentSpec, TlsTemplate, align_up_checked, classify_phdr,
         entry_block, parse_header, parse_tls_template, plan_segment, rd_u32, rd_u64,
@@ -1317,6 +1392,32 @@ fn hhdm_offset() -> Result<u64, Error> {
         image: &S,
         addr_space: &mut UserAddressSpace<X86PageTable>,
         cmd: &[u8],
+        prog_name: Option<&[u8]>,
+        env: &[&[u8]],
+        pie_base: u64,
+        interp_base: u64,
+    ) -> Result<LoadedElf, Error> {
+        load_inner(image, addr_space, cmd, None, prog_name, env, pie_base, interp_base)
+    }
+
+    /// argv 数组模式：参数**精确**（不拆词），argv[0] = 程序名。
+    pub fn load_argv<S: ImageSource + ?Sized>(
+        image: &S,
+        addr_space: &mut UserAddressSpace<X86PageTable>,
+        argv: &[&[u8]],
+        prog_name: Option<&[u8]>,
+        env: &[&[u8]],
+        pie_base: u64,
+        interp_base: u64,
+    ) -> Result<LoadedElf, Error> {
+        load_inner(image, addr_space, &[], Some(argv), prog_name, env, pie_base, interp_base)
+    }
+
+    fn load_inner<S: ImageSource + ?Sized>(
+        image: &S,
+        addr_space: &mut UserAddressSpace<X86PageTable>,
+        cmd: &[u8],
+        argv: Option<&[&[u8]]>,
         prog_name: Option<&[u8]>,
         env: &[&[u8]],
         pie_base: u64,
@@ -1444,7 +1545,7 @@ fn hhdm_offset() -> Result<u64, Error> {
             }),
             None => None,
         };
-        let stack_top = setup_user_stack(addr_space, cmd, prog_name, env, aux)?;
+        let stack_top = setup_user_stack(addr_space, cmd, argv, prog_name, env, aux)?;
         // **安全闸（3P4-1 未完，勿删）**：装配路径已实现，且 TLS 块本身经实测验证
         // 正确（用户态 memory_query 报 PRESENT|USER|WRITABLE、裸指针读到正确初值、
         // rdfsbase 读回 FS base），但 **FS 相对访问**仍失败，且该失败会让用户程序
@@ -1655,6 +1756,7 @@ fn hhdm_offset() -> Result<u64, Error> {
     fn setup_user_stack(
         addr_space: &mut UserAddressSpace<X86PageTable>,
         cmd: &[u8],
+        argv: Option<&[&[u8]]>,
         prog_name: Option<&[u8]>,
         env: &[&[u8]],
         aux: Option<crate::raw::AuxvInfo>,
@@ -1669,7 +1771,7 @@ fn hhdm_offset() -> Result<u64, Error> {
         // 且先于任何资源获取：失败路径不产生待回收资源。
         let stack_size = USER_STACK_PAGES as u64 * PAGE_SIZE;
         let stack_top = USER_STACK_TOP;
-        let block = entry_block(stack_top, cmd.len(), prog_name, env, aux)?;
+        let block = entry_block(stack_top, cmd.len(), prog_name, env, aux, argv)?;
         let stack_bottom = stack_top - stack_size;
 
         // S20：同 load_segment，HHDM 前置先于任何资源获取。
@@ -1724,13 +1826,29 @@ fn hhdm_offset() -> Result<u64, Error> {
             };
 
             let str_base = stack_top - STR_OFF as u64;
-            // 命令行（容量已在 `entry_block` 验证；NUL 必须落地）。
-            let n = cmd.len();
-            for i in 0..n {
-                *page_ptr(str_base + i as u64) = cmd[i];
-            }
-            if n > 0 {
-                *page_ptr(str_base + n as u64) = 0;
+            // 参数串（容量已在 `entry_block` 验证；NUL 必须落地）。
+            // argv 数组模式：逐项落串；旧形态：整条命令行一条串。
+            match argv {
+                Some(items) => {
+                    let mut o = 0u64;
+                    for it in items {
+                        let base = str_base + o;
+                        for (k, b) in it.iter().enumerate() {
+                            *page_ptr(base + k as u64) = *b;
+                        }
+                        *page_ptr(base + it.len() as u64) = 0;
+                        o += (it.len() + 1) as u64;
+                    }
+                }
+                None => {
+                    let n = cmd.len();
+                    for i in 0..n {
+                        *page_ptr(str_base + i as u64) = cmd[i];
+                    }
+                    if n > 0 {
+                        *page_ptr(str_base + n as u64) = 0;
+                    }
+                }
             }
             // 程序名（`AT_EXECFN` 槽的值指向它）。**不是 argv[0]**：argv[0] 是整条命令行，
             // 本槽只为"进程从哪里被 exec 起来"提供单点答案（3P4-2）。
@@ -1757,9 +1875,7 @@ fn hhdm_offset() -> Result<u64, Error> {
             // **argc = 0 时不得写 argv[0] 槽**：该槽即 argv 的 NULL 终结槽，
             // 多写一字会让 envp 位置与消费端规则 argv + (argc + 1) * 8 不一致。
             words.push(block.argc);
-            if block.argc == 1 {
-                words.push(block.argv0);
-            }
+            words.extend_from_slice(&block.argv);
             words.push(0);
             words.extend_from_slice(&block.envp);
             words.push(0);
@@ -1768,6 +1884,11 @@ fn hhdm_offset() -> Result<u64, Error> {
             if let Some(p) = block.prog_name {
                 words.push(AT_EXECFN);
                 words.push(p);
+            }
+            // argv 数组模式标记：消费端据此把 argv[0..argc) 当**精确参数**（不拆词）。
+            if argv.is_some() {
+                words.push(AT_ARGV_MODE);
+                words.push(1);
             }
             // 动态链接五项（阶段 5）：解释器靠它们找到可执行文件的程序头、入口与自身基址。
             if let Some(a) = aux {
@@ -1794,7 +1915,7 @@ fn hhdm_offset() -> Result<u64, Error> {
 }
 
 #[cfg(feature = "user-space")]
-pub use backend::{load, LoadedElf};
+pub use backend::{load, load_argv, LoadedElf};
 
 /// 命令行长度上限的公开再导出（单点定义在 `raw`，供内核 syscall 层引用）。
 ///
@@ -1802,6 +1923,6 @@ pub use backend::{load, LoadedElf};
 /// 否则那个构建面里连模块都没有（cargo 会以"无 test、无 user-space"再编一次库）。
 #[cfg(any(test, feature = "user-space"))]
 pub use crate::raw::{
-    AT_BASE, AT_ENTRY, AT_EXECFN, AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, MAX_CMDLINE_BYTES,
+    AT_ARGV_MODE, AT_BASE, AT_ENTRY, AT_EXECFN, AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, MAX_CMDLINE_BYTES,
     MAX_ENV_BYTES, MAX_ENV_COUNT, MAX_PROG_NAME_BYTES, RSP_OFF_MIN, STR_OFF,
 };

@@ -48,6 +48,7 @@ pub const ACE_PRINCIPAL_OWNER: u32 = 0;
 pub const ACE_WIRE_MAX: usize = 64;
 pub const ACE_WIRE_SIZE: usize = 24;
 pub const AT_EXECFN: u64 = 31;
+pub const AT_ARGV_MODE: u64 = 4096;
 pub const AT_NULL: u64 = 0;
 pub const DERIVE_FLAGS_NONE: u64 = 0;
 pub const ENTRY_KIND_DIRECTORY: u64 = 0;

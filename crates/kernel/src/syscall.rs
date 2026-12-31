@@ -3601,19 +3601,26 @@ fn sys_exec(frame: &mut SyscallFrame) -> u64 {
     // 3P4-2b：`a4/a5` = 显式 envp 的指针与条数；`0/0` = 不传（零回归）。
     let env_ptr = frame.a4;
     let env_count = frame.a5;
+    // 新参数域（a6 ≠ 0）：argv 数组 / 子进程 stdio / cwd。
+    let spec = match read_spawn_spec(frame.a6) {
+        Ok(s) => s,
+        Err(e) => return pack_err(e),
+    };
 
     let image = match resolve_exec_image(arg1) {
         Ok(i) => i,
         Err(e) => return pack_err(e),
     };
     let r = match &image {
-        ExecImage::Slice(bytes) => spawn_elf_image(&bytes[..], arg_ptr, arg_len, env_ptr, env_count, arg1),
+        ExecImage::Slice(bytes) => {
+            spawn_elf_image(&bytes[..], arg_ptr, arg_len, env_ptr, env_count, arg1, spec.as_ref())
+        }
         ExecImage::Shm { id, len } => {
             let src = ShmImage {
                 id: *id,
                 len: *len,
             };
-            spawn_elf_image(&src, arg_ptr, arg_len, env_ptr, env_count, arg1)
+            spawn_elf_image(&src, arg_ptr, arg_len, env_ptr, env_count, arg1, spec.as_ref())
         }
     };
     // 镜像已拷进新进程的段帧，staging 对象使命完成——当场销毁（引用归零即回收帧）。
@@ -3867,6 +3874,91 @@ fn build_exec_env(
     Ok(())
 }
 
+/// `SYS_TASK_SPAWN` / `SYS_TASK_EXEC` 的**新参数域**（`a6` 指向它；`a6 == 0` = 旧行为）。
+///
+/// 定长 7 字（56 字节），全 u64：
+///   [0] argv   —— 指向 u64 指针数组（每项 → NUL 结尾串）；0 = 用 a2/a3 的旧命令行
+///   [1] argc   —— 条数
+///   [2] stdin  —— 子进程 fd0 取父进程哪个 fd；`crate::abi_generated::SPAWN_INHERIT` = 继承父同号 fd
+///   [3] stdout
+///   [4] stderr
+///   [5] cwd    —— 指向 NUL 结尾路径；0 = 继承父 cwd
+///   [6] reserved —— 必须 0
+#[derive(Clone, Copy)]
+struct SpawnSpec {
+    argv: u64,
+    argc: u64,
+    stdio: [u64; 3],
+    cwd: u64,
+}
+
+const SPAWN_SPEC_BYTES: u64 = 7 * 8;
+
+/// 读用户内存里的 `SpawnSpec`（`a6 == 0` ⇒ None，旧行为）。
+fn read_spawn_spec(ptr: u64) -> Result<Option<SpawnSpec>, Error> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    validate_user_range(ptr, SPAWN_SPEC_BYTES, UserAccess::Read)?;
+    let mut raw = [0u8; SPAWN_SPEC_BYTES as usize];
+    unsafe {
+        arch_x86_64::mmio::copy_from_user(raw.as_mut_ptr(), ptr, SPAWN_SPEC_BYTES as usize);
+    }
+    let w = |i: usize| -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+        u64::from_le_bytes(b)
+    };
+    if w(6) != 0 {
+        return Err(Error::InvalidParam);
+    }
+    Ok(Some(SpawnSpec {
+        argv: w(0),
+        argc: w(1),
+        stdio: [w(2), w(3), w(4)],
+        cwd: w(5),
+    }))
+}
+
+/// 从用户态读 argv 数组（`char *const argv[]` 形态）。
+///
+/// 与 `read_user_envp` 的差别：**不**做 `=` 检查、**不**有保留键——argv 是参数，不是环境。
+fn read_user_argv(ptr: u64, count: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, Error> {
+    /// argv 条数上限（防御性；与用户态 `ARGV_MAX` 同量级）。
+    const MAX_ARGV_COUNT: usize = 64;
+    let mut out: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    if count == 0 {
+        return Ok(out);
+    }
+    if count as usize > MAX_ARGV_COUNT {
+        return Err(Error::ArgListTooLong);
+    }
+    let n = count as usize;
+    validate_user_range(ptr, (n * 8) as u64, UserAccess::Read)?;
+    if out.try_reserve(n).is_err() {
+        return Err(Error::OutOfMemory);
+    }
+    let mut total = 0usize;
+    for i in 0..n {
+        let mut raw = [0u8; 8];
+        unsafe {
+            arch_x86_64::mmio::copy_from_user(raw.as_mut_ptr(), ptr + (i * 8) as u64, 8);
+        }
+        let ep = u64::from_le_bytes(raw);
+        if ep == 0 {
+            return Err(Error::InvalidParam);
+        }
+        let remaining = loader::MAX_CMDLINE_BYTES.saturating_sub(total);
+        if remaining < 2 {
+            return Err(Error::ArgListTooLong);
+        }
+        let item = copy_cstr_bytes_from_user(ep, remaining - 1)?;
+        total += item.len() + 1;
+        out.push(item);
+    }
+    Ok(out)
+}
+
 /// 3P4-7：一次 exec 允许的镜像体积上界。
 ///
 /// **语义与 MAX_SYSCALL_BUF_BYTES 不同**：后者是"单次用户拷贝请求"的有界性设计
@@ -3944,6 +4036,7 @@ fn spawn_elf_image<S: loader::ImageSource + ?Sized>(
     env_ptr: u64,
     env_count: u64,
     idx_or_tag: u64,
+    spec: Option<&SpawnSpec>,
 ) -> u64 {
     /// 命令行缓冲容量。KM5：超出即 E2BIG 显式失败——静默截断会把被裁剪的
     /// 命令行伪装成完整交付。A11（owner 指令 2026-09-27）：512 → 4096。
@@ -3991,11 +4084,34 @@ fn spawn_elf_image<S: loader::ImageSource + ?Sized>(
         l
     };
     let cmd = &cmd[..cmd_len];
+    // 新参数域：argv 数组（精确参数，不拆词）。与旧命令行二选一。
+    let mut argv_items: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    if let Some(sp) = spec {
+        if sp.argv != 0 {
+            if arg_len != 0 {
+                return pack_err(Error::InvalidParam);
+            }
+            match read_user_argv(sp.argv, sp.argc) {
+                Ok(v) => argv_items = v,
+                Err(e) => return pack_err(e),
+            }
+        }
+    }
     // C1.1：程序名取自真实加载来源（VFS 路径末段或内建索引名），非 pid 推断。
     let prog_name = match program_name_of(idx_or_tag) {
         Ok(n) => n,
         Err(e) => return pack_err(e),
     };
+    // argv 数组模式：内核把程序名放 argv[0]（POSIX 形态）；调用方只给参数。
+    if !argv_items.is_empty() {
+        let mut v: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+        if v.try_reserve(1 + argv_items.len()).is_err() {
+            return pack_err(Error::OutOfMemory);
+        }
+        v.push(prog_name.as_bytes().to_vec());
+        v.extend(argv_items);
+        argv_items = v;
+    }
     let Ok(mut us) = mm::user_space::UserAddressSpace::<arch_x86_64::paging::X86PageTable>::new()
     else {
         return pack_err(Error::OutOfMemory);
@@ -4008,9 +4124,23 @@ fn spawn_elf_image<S: loader::ImageSource + ?Sized>(
     // 3P4-2b（2026-10-18 裁定）：`a4/a5` = 显式 envp 的指针与条数；`0/0` 表示不传，
     // 内核只给权威引导环境（**零回归**路径）。保留键（PATH/PWD）由 build_exec_env 拒绝。
     // cwd 在此读成自有 String，借用不跨越后续的调度调用（KA3）。
-    let cwd = current_proc_mut()
+    let parent_cwd = current_proc_mut()
         .map(|p| p.cwd())
         .unwrap_or_else(|| alloc::string::String::from("/"));
+    // 新参数域：子进程 cwd（相对路径按当前 cwd 解析成绝对路径）。
+    let mut cwd_override: Option<alloc::string::String> = None;
+    if let Some(sp) = spec {
+        if sp.cwd != 0 {
+            match copy_path_from_user(sp.cwd, MAX_USER_PATH_BYTES) {
+                Ok(p) => match absolute_path(&p) {
+                    Ok(a) => cwd_override = Some(a),
+                    Err(e) => return pack_err(e),
+                },
+                Err(e) => return pack_err(e),
+            }
+        }
+    }
+    let cwd = cwd_override.clone().unwrap_or(parent_cwd);
     let mut env_buf: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     if let Err(e) = build_exec_env(&cwd, env_ptr, env_count, &mut env_buf) {
         return pack_err(e);
@@ -4019,15 +4149,29 @@ fn spawn_elf_image<S: loader::ImageSource + ?Sized>(
 
     // 3P4-2：程序名经 auxv 型 AT_EXECFN 槽交付（**不改 argv[0] 含义**——后者仍是整条
     // 命令行）。程序名的单点来源是本函数的 prog_name（VFS 路径末段或内建索引名）。
-    let loaded = match loader::load(
-        image,
-        &mut us,
-        cmd,
-        Some(prog_name.as_bytes()),
-        &env_refs,
-        USER_PIE_BASE,
-        USER_INTERP_BASE,
-    ) {
+    let argv_refs: alloc::vec::Vec<&[u8]> = argv_items.iter().map(|v| v.as_slice()).collect();
+    let loaded_res = if argv_items.is_empty() {
+        loader::load(
+            image,
+            &mut us,
+            cmd,
+            Some(prog_name.as_bytes()),
+            &env_refs,
+            USER_PIE_BASE,
+            USER_INTERP_BASE,
+        )
+    } else {
+        loader::load_argv(
+            image,
+            &mut us,
+            &argv_refs,
+            Some(prog_name.as_bytes()),
+            &env_refs,
+            USER_PIE_BASE,
+            USER_INTERP_BASE,
+        )
+    };
+    let loaded = match loaded_res {
         Ok(l) => l,
         Err(e) => return pack_err(e),
     };
@@ -4044,7 +4188,7 @@ fn spawn_elf_image<S: loader::ImageSource + ?Sized>(
     let parent_pid = current_proc_mut().map(|p| p.pid()).unwrap_or(0);
     // 管道方案 A：子进程继承父进程 fd 表（含 pipe 端）。克隆表并为每个
     // Pipe { id } 递增引用计数，使子进程继承的 pipe 端也持有一个 ref。
-    let inherited = match current_proc_mut() {
+    let mut inherited = match current_proc_mut() {
         Some(parent) => match clone_inherited_fd_table(parent) {
             Ok(t) => Some(t),
             // 引用计数上限不可达的极端防御：如实上抛而非静默丢表。
@@ -4052,6 +4196,41 @@ fn spawn_elf_image<S: loader::ImageSource + ?Sized>(
         },
         None => None,
     };
+    // 新参数域：子进程 0/1/2 的来源（父进程的 fd 号；crate::abi_generated::SPAWN_INHERIT = 继承父同号 fd）。
+    if let Some(sp) = spec {
+        if sp.stdio.iter().any(|&x| x != crate::abi_generated::SPAWN_INHERIT) {
+            let Some(parent) = current_proc_mut() else {
+                return pack_err(Error::NotFound);
+            };
+            let Some(table) = inherited.as_mut() else {
+                return pack_err(Error::NotFound);
+            };
+            while table.len() < 3 {
+                table.push(None);
+            }
+            for (slot, &src) in sp.stdio.iter().enumerate() {
+                if src == crate::abi_generated::SPAWN_INHERIT {
+                    continue;
+                }
+                let h = match parent.get_fd(src as usize) {
+                    Some(h) => h,
+                    None => return pack_err(Error::BadFd),
+                };
+                // 被替换掉的旧槽（父表克隆来的）要先放引用，否则管道引用计数会漏。
+                if let Some(old) = table[slot].take() {
+                    if let vfs::file_handle::OpenHandle::Pipe { id, writer, .. } = old {
+                        let _ = ipc::pipe_ref_dec(id, writer);
+                    }
+                }
+                if let vfs::file_handle::OpenHandle::Pipe { id, writer, .. } = &h {
+                    if ipc::pipe_ref_inc(*id, *writer).is_err() {
+                        return pack_err(Error::NoSpace);
+                    }
+                }
+                table[slot] = Some(h);
+            }
+        }
+    }
     // A1 / ADR-033 (V2 fix): 子进程身份经单点决策 compute_child_identity。
     // init 内建索引仅 System 调用者可派生 System/uid=1；User 调用者被拒（PermissionDenied）。
     let caller = current_proc_mut()
@@ -4077,6 +4256,7 @@ fn spawn_elf_image<S: loader::ImageSource + ?Sized>(
         trampoline,
         inherited,
         child_identity,
+        cwd_override,
     ) {
         Ok(pid) => {
             // 3P4-1：主线程 TLS 的 FS base 由 loader 写进地址空间，spawn 已在
@@ -4113,6 +4293,11 @@ fn sys_task_exec(frame: &mut SyscallFrame) -> DispatchResult {
     let path_ptr = frame.a1;
     let cmd_ptr = frame.a2;
     let cmd_len = frame.a3;
+    // 新参数域（a6 ≠ 0）：argv 数组 / cwd。stdio 在 exec 上没有入口（同进程换映像）。
+    let spec = match read_spawn_spec(frame.a6) {
+        Ok(s) => s,
+        Err(e) => return done(pack_err(e)),
+    };
 
     if path_ptr == BUILTIN_INDEX_INIT || path_ptr == BUILTIN_INDEX_SHELL {
         return done(pack_err(Error::InvalidParam));
@@ -4157,6 +4342,7 @@ fn sys_task_exec(frame: &mut SyscallFrame) -> DispatchResult {
         &prog_name,
         frame.a4,
         frame.a5,
+        spec.as_ref(),
     );
     // staging 对象使命完成：成功换映像后新段帧已自带内容，失败时也没有别的持有者。
     if let ExecImage::Shm { id, .. } = image {
@@ -4182,43 +4368,102 @@ fn exec_into_current_process(
     prog_name: &str,
     env_ptr: u64,
     env_count: u64,
+    spec: Option<&SpawnSpec>,
 ) -> Result<(), Error> {
+    // 新参数域：argv 数组（精确参数）与 cwd。stdio 在 exec 上没有入口（同进程换映像，
+    // fd 表本来就不动）——显式给了就如实拒绝，不静默忽略。
+    let mut argv_items: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    let mut cwd_override: Option<alloc::string::String> = None;
+    if let Some(sp) = spec {
+        if sp.argv != 0 {
+            if !cmd.is_empty() {
+                return Err(Error::InvalidParam);
+            }
+            argv_items = read_user_argv(sp.argv, sp.argc)?;
+            // argv 数组模式：内核把程序名放 argv[0]（POSIX 形态）。
+            if !argv_items.is_empty() {
+                let mut v: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+                v.try_reserve(1 + argv_items.len()).map_err(|_| Error::OutOfMemory)?;
+                v.push(prog_name.as_bytes().to_vec());
+                v.extend(argv_items);
+                argv_items = v;
+            }
+        }
+        if sp.stdio.iter().any(|&x| x != crate::abi_generated::SPAWN_INHERIT) {
+            return Err(Error::NotSupported);
+        }
+        if sp.cwd != 0 {
+            let p = copy_path_from_user(sp.cwd, MAX_USER_PATH_BYTES)?;
+            cwd_override = Some(absolute_path(&p)?);
+        }
+    }
     let Ok(mut us) = mm::user_space::UserAddressSpace::<arch_x86_64::paging::X86PageTable>::new()
     else {
         return Err(Error::OutOfMemory);
     };
     // 环境与 spawn 同源（权威引导环境 + 调用方显式条目，见 build_exec_env）。
-    let cwd = current_proc_mut()
-        .map(|p| p.cwd())
-        .unwrap_or_else(|| alloc::string::String::from("/"));
+    let cwd = match &cwd_override {
+        Some(c) => c.clone(),
+        None => current_proc_mut()
+            .map(|p| p.cwd())
+            .unwrap_or_else(|| alloc::string::String::from("/")),
+    };
     let mut env_buf: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     build_exec_env(&cwd, env_ptr, env_count, &mut env_buf)?;
     let env_refs: alloc::vec::Vec<&[u8]> = env_buf.iter().map(|v| v.as_slice()).collect();
 
+    let argv_refs: alloc::vec::Vec<&[u8]> = argv_items.iter().map(|v| v.as_slice()).collect();
+    let use_argv = !argv_items.is_empty();
     let loaded = match image {
-        ExecImage::Slice(bytes) => loader::load(
-            &bytes[..],
-            &mut us,
-            cmd,
-            Some(prog_name.as_bytes()),
-            &env_refs,
-            USER_PIE_BASE,
-            USER_INTERP_BASE,
-        )?,
+        ExecImage::Slice(bytes) => {
+            if use_argv {
+                loader::load_argv(
+                    &bytes[..],
+                    &mut us,
+                    &argv_refs,
+                    Some(prog_name.as_bytes()),
+                    &env_refs,
+                    USER_PIE_BASE,
+                    USER_INTERP_BASE,
+                )?
+            } else {
+                loader::load(
+                    &bytes[..],
+                    &mut us,
+                    cmd,
+                    Some(prog_name.as_bytes()),
+                    &env_refs,
+                    USER_PIE_BASE,
+                    USER_INTERP_BASE,
+                )?
+            }
+        }
         ExecImage::Shm { id, len } => {
             let src = ShmImage {
                 id: *id,
                 len: *len,
             };
-            loader::load(
-                &src,
-                &mut us,
-                cmd,
-                Some(prog_name.as_bytes()),
-                &env_refs,
-                USER_PIE_BASE,
-                USER_INTERP_BASE,
-            )?
+            if use_argv {
+                loader::load_argv(
+                    &src,
+                    &mut us,
+                    &argv_refs,
+                    Some(prog_name.as_bytes()),
+                    &env_refs,
+                    USER_PIE_BASE,
+                    USER_INTERP_BASE,
+                )?
+            } else {
+                loader::load(
+                    &src,
+                    &mut us,
+                    cmd,
+                    Some(prog_name.as_bytes()),
+                    &env_refs,
+                    USER_PIE_BASE,
+                    USER_INTERP_BASE,
+                )?
+            }
         }
     };
     // 与 spawn 同一判定：loader 能解析 PT_INTERP，但"把解释器装进同一地址空间并转交
@@ -4245,6 +4490,12 @@ fn exec_into_current_process(
         trampoline,
         af,
     )?;
+    // 新参数域：exec 时显式给的 cwd 在换映像成功后生效（等价于先 chdir 再 exec）。
+    if let Some(c) = cwd_override {
+        if let Some(p) = current_proc_mut() {
+            p.set_cwd(c);
+        }
+    }
     // CLOEXEC：POSIX 在 exec **成功**时关闭这些 fd。放在换映像之后、**桶锁之外**——
     // 剔除路径要动 flock（vfs 锁），排在 per-pid 桶锁里就是一条新的锁序边。
     // 失败路径上 fd 原样保留（本函数在此之前已返回）。

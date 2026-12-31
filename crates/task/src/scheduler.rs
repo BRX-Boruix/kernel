@@ -485,7 +485,7 @@ pub fn spawn(
     user_stack_top: u64,
     addr_space: UserAddressSpace<X86PageTable>,
 ) -> Result<usize, Error> {
-    spawn_with_ppid_fds(0, name, entry_rip, user_stack_top, addr_space, 0, None, ProcessIdentity::default_user())
+    spawn_with_ppid_fds(0, name, entry_rip, user_stack_top, addr_space, 0, None, ProcessIdentity::default_user(), None)
 }
 
 /// 校验并拷贝程序名进定长 PCB 缓冲。
@@ -512,7 +512,7 @@ pub fn spawn_with_ppid(
     user_stack_top: u64,
     addr_space: UserAddressSpace<X86PageTable>,
 ) -> Result<usize, Error> {
-    spawn_with_ppid_fds(ppid, name, entry_rip, user_stack_top, addr_space, 0, None, ProcessIdentity::default_user())
+    spawn_with_ppid_fds(ppid, name, entry_rip, user_stack_top, addr_space, 0, None, ProcessIdentity::default_user(), None)
 }
 
 /// 带 fd 表继承的 spawn 公开形态（pipe-features 方案 A）。`None` 等价于
@@ -529,6 +529,7 @@ pub fn spawn_with_ppid_fds(
     trampoline: u64,
     inherited_fds: Option<alloc::vec::Vec<Option<vfs::file_handle::OpenHandle>>>,
     identity: ProcessIdentity,
+    cwd_override: Option<alloc::string::String>,
 ) -> Result<usize, Error> {
     // **此处不得 drain 内核栈**（task1 K3 的"延迟回收先于新分配"已被推翻）。
     //
@@ -551,7 +552,10 @@ pub fn spawn_with_ppid_fds(
     // （2026-10 实测：`cd /volumes/BORUIX_DATA/3p && tcc hello.c` 报
     // `file 'hello.c' not found`，而同一行改用绝对路径就能装载文件）。
     // 快照与校验放在**同一次持锁**内：分两次加锁会在两次之间给父进程改 cwd 的机会。
-    let inherited_cwd = if ppid != 0 {
+    let inherited_cwd = if let Some(c) = cwd_override {
+        // 调用方显式给了 cwd（SYS_TASK_SPAWN 的新参数域）：直接用，不再问父进程。
+        Some(c)
+    } else if ppid != 0 {
         let guard = proc_bucket_lock(ppid);
         match guard.get(&ppid) {
             Some(p) if p.proc.state() != TaskState::Exit => Some(p.proc.cwd()),
@@ -5547,7 +5551,7 @@ pub mod test_hooks {
     ) -> Result<usize, Error> {
         let us = UserAddressSpace::<X86PageTable>::new()?;
         let trampoline = us.install_signal_restorer().map_err(|_| Error::OutOfMemory)?;
-        spawn_with_ppid_fds(ppid, name, 0x1000, 0x5000, us, trampoline, None, identity)
+        spawn_with_ppid_fds(ppid, name, 0x1000, 0x5000, us, trampoline, None, identity, None)
     }
 
     /// 把 `pid` 置为"当前运行进程"（`s.current` + `CURRENT_PROC` 同步），
